@@ -38,6 +38,7 @@ interface TelegramReportsPanelProps {
     telegram_chat_id?: string | null;
     telegram_username?: string | null;
     telegram_linked_at?: string | null;
+    telegram_connect_url?: string | null;
   }>;
   initialStatus?: TelegramStatusPayload | null;
   onChanged?: () => void;
@@ -83,6 +84,7 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
   const [telegramWebhookUrl, setTelegramWebhookUrl] = useState<string | null>(null);
   const [copiedBotLink, setCopiedBotLink] = useState(false);
   const [copiedCronUrl, setCopiedCronUrl] = useState(false);
+  const [copiedStudentLinkId, setCopiedStudentLinkId] = useState<number | null>(null);
 
   // Automated Schedule State
   const [dailyEnabled, setDailyEnabled] = useState(
@@ -1240,23 +1242,46 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={
-                        !st.telegram_chat_id ||
-                        !hasTelegramToken ||
-                        sendingTelegramStudentId === st.id
-                      }
-                      onClick={() => void handleSendWeeklyNow(st.id)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-[#229ED9] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#1C88BC] disabled:opacity-40 cursor-pointer shrink-0"
-                    >
-                      {sendingTelegramStudentId === st.id ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Send className="h-3 w-3" />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!st.telegram_chat_id && (st.telegram_connect_url || telegramBotLink) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const link = st.telegram_connect_url || telegramBotLink || '';
+                            if (!link) return;
+                            void navigator.clipboard?.writeText(link);
+                            setCopiedStudentLinkId(st.id);
+                            setNotice(`تم نسخ رابط الربط المباشر للطالب ${st.full_name} — أرسله لولي الأمر على واتساب ليضغط Start في تليجرام.`);
+                            window.setTimeout(() => setCopiedStudentLinkId((prev) => (prev === st.id ? null : prev)), 2500);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-[#0077A8] hover:bg-sky-100 cursor-pointer shrink-0"
+                        >
+                          {copiedStudentLinkId === st.id ? (
+                            <Check className="h-3 w-3 text-emerald-700" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {copiedStudentLinkId === st.id ? 'تم النسخ' : 'نسخ رابط الربط'}
+                        </button>
                       )}
-                      إرسال التقرير
-                    </button>
+                      <button
+                        type="button"
+                        disabled={
+                          !st.telegram_chat_id ||
+                          !hasTelegramToken ||
+                          sendingTelegramStudentId === st.id
+                        }
+                        onClick={() => void handleSendWeeklyNow(st.id)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#229ED9] px-2.5 py-1.5 text-[11px] font-extrabold text-white hover:bg-[#1C88BC] disabled:opacity-40 cursor-pointer shrink-0"
+                      >
+                        {sendingTelegramStudentId === st.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Send className="h-3 w-3" />
+                        )}
+                        إرسال التقرير
+                      </button>
+                    </div>
                   </div>
                 ))
               )}

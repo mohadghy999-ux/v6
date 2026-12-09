@@ -6,6 +6,9 @@ import {
   Bell,
   BookOpen,
   CalendarCheck,
+  Check,
+  Copy,
+  ExternalLink,
   Film,
   Flame,
   Gift,
@@ -85,6 +88,7 @@ interface StudentDashboardPayload {
     botUsername: string | null;
     botLink: string | null;
     connectUrl: string | null;
+    personalConnectUrl?: string | null;
     groupChatId?: string | null;
     groupInviteUrl?: string | null;
   };
@@ -191,6 +195,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   // Account Switcher Modal
   const [showSwitcher, setShowSwitcher] = useState(false);
   const [showTourVideo, setShowTourVideo] = useState(false);
+  const [copiedParentLink, setCopiedParentLink] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     setError(null);
@@ -597,6 +602,62 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               {/* OVERVIEW */}
               {activeTab === 'overview' && (
                 <div className="space-y-5">
+                  {!data.student.telegram_chat_id && data.telegram?.configured && (
+                    <div className="rounded-3xl border border-sky-200 bg-gradient-to-l from-[#E0F2FE] to-white p-5 shadow-xs space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-extrabold text-amber-900">
+                            حساب ولي الأمر غير مربوط بتليجرام بعد
+                          </div>
+                          <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                            اربط تليجرام ولي الأمر الآن لاستلام التقارير الأسبوعية تلقائياً
+                          </h2>
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            افتح الرابط التالي من هاتف ولي الأمر واضغط <strong>بدء (Start)</strong> للربط الفوري، أو أرسل الرابط لولي الأمر عبر واتساب.
+                            {data.student.phone ? (
+                              <>
+                                {' '}رقم ولي الأمر المسجل:{' '}
+                                <span className="font-mono-num font-bold text-slate-900" dir="ltr">
+                                  {data.student.phone}
+                                </span>
+                              </>
+                            ) : (
+                              ' تأكد من إدخال رقم هاتف ولي الأمر في تبويب «حسابي».'
+                            )}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <a
+                            href={data.telegram.personalConnectUrl || data.telegram.connectUrl || 'https://t.me/OmaraQuranBot'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#229ED9] px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:bg-[#1C88BC] whitespace-nowrap"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            ربط تليجرام الآن
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const link =
+                                data.telegram?.personalConnectUrl ||
+                                data.telegram?.connectUrl ||
+                                'https://t.me/OmaraQuranBot';
+                              void navigator.clipboard?.writeText(link);
+                              setCopiedParentLink(true);
+                              setToast('تم نسخ رابط الربط المباشر لولي الأمر — أرسله على واتساب ليضغط عليه ويضغط Start.');
+                              window.setTimeout(() => setCopiedParentLink(false), 2500);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-300 bg-white px-3.5 py-2 text-xs font-extrabold text-[#0077A8] hover:bg-sky-50 cursor-pointer whitespace-nowrap"
+                          >
+                            {copiedParentLink ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                            {copiedParentLink ? 'تم النسخ' : 'نسخ رابط الربط لولي الأمر'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Soft Course-Style Progress Card 1: Memorization & Group */}
                   <div className="rounded-3xl bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-slate-100/80">
                     <div className="flex flex-wrap items-center justify-between gap-4">

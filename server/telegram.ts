@@ -177,24 +177,34 @@ export function deriveDeterministicTelegramWebhookSecret(botToken: string): stri
     .slice(0, 48);
 }
 
+export function isAuthGatedPreviewOrigin(origin: string | null | undefined): boolean {
+  const clean = String(origin || '').trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(clean) ||
+    /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[^/]+/i.test(clean)
+  );
+}
+
 export function getExpectedHttpsWebhookOrigin(
   settings?: Partial<MessagingSettingsRow> | null,
   requestOrigin?: string | null
 ): string | null {
   const reqOrig = (requestOrigin || '').trim().replace(/\/+$/, '');
-  if (reqOrig.startsWith('https://') && !/^https:\/\/(localhost|127\.0\.0\.1)\b/i.test(reqOrig)) {
+  if (reqOrig.startsWith('https://') && !isAuthGatedPreviewOrigin(reqOrig)) {
     return reqOrig;
   }
   const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl.startsWith('https://') && !/^https:\/\/(localhost|127\.0\.0\.1)\b/i.test(envUrl)) {
+  if (envUrl.startsWith('https://') && !isAuthGatedPreviewOrigin(envUrl)) {
     return envUrl;
   }
   const savedWebhookUrl = typeof settings?.telegram_webhook_url === 'string' ? settings.telegram_webhook_url.trim() : '';
   if (savedWebhookUrl.startsWith('https://')) {
     try {
       const parsed = new URL(savedWebhookUrl);
-      if (!/^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname)) {
-        return `${parsed.protocol}//${parsed.host}`;
+      const origin = `${parsed.protocol}//${parsed.host}`;
+      if (!isAuthGatedPreviewOrigin(origin)) {
+        return origin;
       }
     } catch {
       // Ignore invalid saved URL
@@ -741,13 +751,18 @@ export async function checkAndHealTelegramConnection(options?: {
     const expectedHttpsOrigin = getExpectedHttpsWebhookOrigin(settings, options?.originUrl);
     const expectedWebhookUrl = expectedHttpsOrigin ? `${expectedHttpsOrigin}/api/telegram/webhook` : null;
     const currentWebhookUrl = (webhookInfo?.url || '').trim() || null;
+    const hasExternalProdWebhook = Boolean(
+      currentWebhookUrl &&
+        currentWebhookUrl.startsWith('https://') &&
+        !isAuthGatedPreviewOrigin(currentWebhookUrl)
+    );
 
     if (options?.allowHeal !== false && settings.telegram_enabled) {
       if (expectedWebhookUrl) {
         const hasRecentError =
           Boolean(webhookInfo?.last_error_message) &&
           typeof webhookInfo?.last_error_date === 'number' &&
-          Date.now() / 1000 - webhookInfo.last_error_date < 3600;
+          Date.now() / 1000 - webhookInfo.last_error_date < 86_400;
         const needsRebind = currentWebhookUrl !== expectedWebhookUrl || hasRecentError;
 
         if (needsRebind) {
@@ -788,8 +803,11 @@ export async function checkAndHealTelegramConnection(options?: {
           healedWebhook = true;
         }
         stopTelegramPollingLoop();
+      } else if (hasExternalProdWebhook) {
+        // An external production HTTPS webhook (e.g. Vercel) is already active — never overwrite or delete it from preview/dev
+        stopTelegramPollingLoop();
       } else if (!isServerlessRuntime()) {
-        // Dedicated server without HTTPS webhook: ensure polling is alive
+        // Dedicated local server with no external webhook: use polling cleanly
         if (currentWebhookUrl) {
           await callTelegramApi(botToken, 'deleteWebhook', { drop_pending_updates: false }).catch(
             () => undefined
@@ -1207,9 +1225,15 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
     }
     candidatePhone = String(msg.contact.phone_number);
   } else if (text && !text.startsWith('/')) {
-    const digitsOnly = normalizeArabicDigits(text).replace(/[^\d]/g, '');
+    const asciiText = normalizeArabicDigits(text);
+    const digitsOnly = asciiText.replace(/[^\d]/g, '');
     if (digitsOnly.length >= 7 && digitsOnly.length <= 16) {
       candidatePhone = digitsOnly;
+    } else {
+      const embeddedPhone = /(?:\+?20|0020)?0?1[0125]\d{8}/.exec(asciiText.replace(/[\s\-()]/g, ''));
+      if (embeddedPhone?.[0]) {
+        candidatePhone = embeddedPhone[0].replace(/[^\d]/g, '');
+      }
     }
   }
 
@@ -1231,20 +1255,23 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
     full_name: string;
     student_code: string | null;
     phone: string | null;
+    parent_whatsapp: string | null;
     parent_relation: string | null;
     group_name: string | null;
   }>(
-    `SELECT u.id, u.role, u.full_name, u.student_code, u.phone, u.parent_relation,
+    `SELECT u.id, u.role, u.full_name, u.student_code, u.phone, u.parent_whatsapp, u.parent_relation,
             g.name as group_name
      FROM users u
      LEFT JOIN groups g ON g.id = u.group_id
-     WHERE u.status = 'active' AND u.role IN ('student', 'sheikh')
+     WHERE u.status != 'suspended' AND u.role IN ('student', 'sheikh')
      ORDER BY u.id ASC`
   );
 
-  const matchedSheikh = allCandidates.find((u) => u.role === 'sheikh' && phonesMatch(candidatePhone, u.phone));
+  const matchedSheikh = allCandidates.find(
+    (u) => u.role === 'sheikh' && (phonesMatch(candidatePhone, u.phone) || phonesMatch(candidatePhone, u.parent_whatsapp))
+  );
   const matchedStudents = allCandidates.filter(
-    (u) => u.role === 'student' && phonesMatch(candidatePhone, u.phone)
+    (u) => u.role === 'student' && (phonesMatch(candidatePhone, u.phone) || phonesMatch(candidatePhone, u.parent_whatsapp))
   );
 
   const now = new Date().toISOString();

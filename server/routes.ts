@@ -54,6 +54,7 @@ import {
   DEFAULT_TELEGRAM_GROUP_CHAT_ID,
   checkAndHealTelegramConnection,
   configureTelegramBotAndWebhook,
+  createStudentTelegramStartToken,
   getEffectiveTelegramBotToken,
   getEffectiveTelegramGroupChatId,
   getTelegramStatusPayload,
@@ -687,6 +688,12 @@ export function registerRoutes(app: Express): void {
           : undefined;
       const valid = await verifyTelegramWebhookSecret(secretHeader);
       if (!valid) {
+        await logTechnical(
+          'warn',
+          'telegram_webhook_auth',
+          'رفض طلب Webhook لتليجرام بسبب عدم تطابق رمز الأمان',
+          secretHeader ? 'secret_mismatch' : 'missing_secret_header'
+        ).catch(() => undefined);
         res.status(401).json({ ok: false, error: 'Unauthorized Telegram webhook request.' });
         return;
       }
@@ -2142,6 +2149,10 @@ export function registerRoutes(app: Express): void {
         targetStudentId
       );
 
+      const personalConnectUrl = botUsername
+        ? `https://t.me/${botUsername}?start=${createStudentTelegramStartToken(targetStudentId)}`
+        : null;
+
       res.json({
         student,
         academyName: platformSettings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله',
@@ -2151,6 +2162,7 @@ export function registerRoutes(app: Express): void {
           botUsername: botUsername || null,
           botLink: botUsername ? `https://t.me/${botUsername}` : 'https://t.me',
           connectUrl: telegramConnectUrl,
+          personalConnectUrl,
           groupChatId: telegramGroupChatId || DEFAULT_TELEGRAM_GROUP_CHAT_ID,
           groupInviteUrl: groupInviteResult.inviteUrl || null,
         },
@@ -2869,8 +2881,17 @@ export function registerRoutes(app: Express): void {
       const todayAbsenceDeductions = roundToOneDecimal(Number(absDedRow?.s || 0));
       const todayPointsAwarded = roundToOneDecimal(Number(ptsAwardRow?.s || 0));
       const todayPointsDeducted = roundToOneDecimal(Number(ptsDedRow?.s || 0));
+      const msgSettingsForOverview = await getMessagingSettings().catch(() => null);
+      const overviewBotUsername = (msgSettingsForOverview?.telegram_bot_username || '').trim();
       for (const st of students) {
         st.points_balance = roundToOneDecimal(Number(st.points_balance || 0));
+        const sid = Number(st.id);
+        st.telegram_connect_url =
+          overviewBotUsername && Number.isInteger(sid) && sid > 0
+            ? `https://t.me/${overviewBotUsername}?start=${createStudentTelegramStartToken(sid)}`
+            : overviewBotUsername
+            ? `https://t.me/${overviewBotUsername}`
+            : null;
       }
 
       const [openSupportRow, unreadSupportRow, settings, holidays, rewards] = await Promise.all([

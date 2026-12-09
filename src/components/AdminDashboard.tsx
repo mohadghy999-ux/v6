@@ -151,6 +151,7 @@ interface AdminOverviewData {
     telegram_chat_id?: string | null;
     telegram_username?: string | null;
     telegram_linked_at?: string | null;
+    telegram_connect_url?: string | null;
     created_at: string;
     last_login_at?: string | null;
     active_session_count?: number;
