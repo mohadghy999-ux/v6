@@ -21,6 +21,7 @@ export interface MessagingSettingsRow {
   telegram_bot_token?: string | null;
   telegram_bot_username?: string | null;
   telegram_webhook_secret?: string | null;
+  telegram_webhook_url?: string | null;
   telegram_enabled?: number;
   telegram_sheikh_chat_id?: string | null;
   telegram_group_chat_id?: string | null;

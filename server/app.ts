@@ -57,9 +57,26 @@ export function createApiApp(): Express {
       const now = Date.now();
       if (now - lastAutoCheckAt >= 60_000) {
         lastAutoCheckAt = now;
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http')
+          .split(',')[0]
+          .trim()
+          .toLowerCase();
+        const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+          .split(',')[0]
+          .trim();
+        const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : '';
+        const originUrl =
+          safeHost && forwardedProto === 'https'
+            ? `https://${safeHost}`
+            : (process.env.APP_URL || '').trim().replace(/\/+$/, '') || null;
+
         const jobPromise = Promise.allSettled([
-          runAutoAbsenceJob({ forceRun: false }),
-          runScheduledTelegramCron(),
+          runAutoAbsenceJob({ forceRun: false }).catch((err) => {
+            console.error('Serverless auto-absence check error:', err);
+          }),
+          runScheduledTelegramCron({ originUrl }).catch((err) => {
+            console.error('Serverless Telegram cron check error:', err);
+          }),
         ]);
         try {
           const ctxSymbol = Symbol.for('@vercel/request-context');

@@ -4,19 +4,36 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createApiApp, ensureAppInitialized } from './server/app.ts';
-import { closeDatabase, isServerlessRuntime } from './server/db.ts';
+import { closeDatabase, isServerlessRuntime, logTechnical } from './server/db.ts';
 import { setupWebSocket } from './server/realtime.ts';
 import { runAutoAbsenceJob } from './server/pointsAndAttendance.ts';
-import { runScheduledTelegramCron } from './server/telegram.ts';
+import {
+  runScheduledTelegramCron,
+  startTelegramPollingLoop,
+  stopTelegramPollingLoop,
+} from './server/telegram.ts';
 
 async function bootstrap() {
   await ensureAppInitialized();
 
   let schedulerTimer: ReturnType<typeof setInterval> | null = null;
   if (!isServerlessRuntime()) {
+    startTelegramPollingLoop();
     const runTick = async () => {
-      await runAutoAbsenceJob({ forceRun: false }).catch(() => undefined);
-      await runScheduledTelegramCron().catch(() => undefined);
+      await runAutoAbsenceJob({ forceRun: false }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('Scheduled auto-absence error:', msg);
+        void logTechnical('error', 'scheduler_auto_absence', 'خطأ في مجدول الغياب التلقائي', msg).catch(
+          () => undefined
+        );
+      });
+      await runScheduledTelegramCron().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('Scheduled Telegram cron error:', msg);
+        void logTechnical('error', 'scheduler_telegram', 'خطأ في مجدول تقارير تليجرام', msg).catch(
+          () => undefined
+        );
+      });
     };
     void runTick();
     schedulerTimer = setInterval(() => {
@@ -34,14 +51,61 @@ async function bootstrap() {
     fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'));
 
   if (!isProd) {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server },
+        hmr: hmrDisabled ? false : { overlay: false },
+        ws: hmrDisabled ? false : { server, path: '/__vite_hmr' },
+        watch: hmrDisabled ? null : undefined,
       },
       appType: 'spa',
     });
+    if (hmrDisabled) {
+      app.get('/@vite/client', (_req, res) => {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url) { return url; }
+export function createHotContext() {
+  return {
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+    data: {},
+  };
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+      });
+    }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
@@ -78,6 +142,7 @@ async function bootstrap() {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`Received ${signal}, shutting down cleanly...`);
+    stopTelegramPollingLoop();
     if (schedulerTimer) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;

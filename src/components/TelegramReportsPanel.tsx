@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Bot,
   Check,
@@ -15,6 +16,7 @@ import {
   RefreshCw,
   Send,
   Users,
+  Wifi,
 } from 'lucide-react';
 import {
   apiRequest,
@@ -152,10 +154,59 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
   );
 
   useEffect(() => {
+    if (initialStatus) {
+      statusDataRef.current = initialStatus;
+      setStatusData(initialStatus);
+      setLoading(false);
+    }
+  }, [initialStatus]);
+
+  useEffect(() => {
     void loadStatus(true);
   }, [loadStatus]);
 
+  const handleReconnectTelegram = async () => {
+    setActionLoading('reconnect_telegram');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<TelegramStatusPayload & { ok: boolean }>(
+        '/api/admin/telegram/reconnect',
+        { method: 'POST' }
+      );
+      statusDataRef.current = res;
+      setStatusData(res);
+      if (res.connectionHealth?.webhookUrl) {
+        setTelegramWebhookUrl(res.connectionHealth.webhookUrl);
+      }
+      if (res.connectionHealth?.connected) {
+        setNotice(
+          res.connectionHealth.mode === 'webhook'
+            ? 'تم فحص وتثبيت اتصال تليجرام عبر Webhook بنجاح ✓'
+            : 'تم فحص وتفعيل الاتصال المباشر المستمر مع تليجرام بنجاح ✓'
+        );
+      } else {
+        setError(
+          res.connectionHealth?.lastErrorMessage ||
+            'تعذر تأكيد اتصال بوت تليجرام. تحقق من التوكن وتفعيل البوت.'
+        );
+      }
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر فحص وإعادة تثبيت اتصال تليجرام.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const hasTelegramToken = Boolean(statusData?.settings.hasTelegramBotToken);
+  const liveTelegramEnabled = Boolean(statusData?.settings.telegram_enabled);
+  const connectionHealth = statusData?.connectionHealth;
+  const activeWebhookUrl =
+    telegramWebhookUrl ||
+    connectionHealth?.webhookUrl ||
+    statusData?.settings.telegram_webhook_url ||
+    null;
   const telegramBotUsername = statusData?.settings.telegram_bot_username || '';
   const telegramBotLink = telegramBotUsername ? `https://t.me/${telegramBotUsername}` : null;
   const effectiveGroupChatId =
@@ -545,14 +596,30 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
                 <h2 className="text-lg font-extrabold text-slate-900">
                   الربط والتقارير — بوت تليجرام الآلي (100% مجاني)
                 </h2>
-                {hasTelegramToken && telegramEnabled ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-0.5 text-xs font-extrabold text-emerald-800">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    البوت مفعّل {telegramBotUsername ? `(@${telegramBotUsername})` : ''}
-                  </span>
+                {hasTelegramToken && liveTelegramEnabled ? (
+                  connectionHealth?.connected === false ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-3 py-0.5 text-xs font-extrabold text-rose-800">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      الاتصال متقطع — يلزم فحص الربط
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-0.5 text-xs font-extrabold text-emerald-800">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {connectionHealth?.mode === 'polling'
+                        ? `متصل مباشر ${telegramBotUsername ? `(@${telegramBotUsername})` : ''}`
+                        : connectionHealth?.mode === 'webhook'
+                        ? `متصل (Webhook) ${telegramBotUsername ? `(@${telegramBotUsername})` : ''}`
+                        : `البوت مفعّل ${telegramBotUsername ? `(@${telegramBotUsername})` : ''}`}
+                    </span>
+                  )
                 ) : (
                   <span className="rounded-full bg-amber-100 px-3 py-0.5 text-xs font-extrabold text-amber-800">
                     {hasTelegramToken ? 'البوت موقوف مؤقتاً' : 'في انتظار ربط التوكن'}
+                  </span>
+                )}
+                {statusData?.runtime?.cairoTime && (
+                  <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
+                    القاهرة: {statusData.runtime.cairoTime}
                   </span>
                 )}
               </div>
@@ -562,16 +629,37 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadStatus(false)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            تحديث الحالة
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={actionLoading === 'reconnect_telegram'}
+              onClick={() => void handleReconnectTelegram()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-extrabold text-[#0077A8] hover:bg-sky-100 disabled:opacity-50 cursor-pointer"
+            >
+              {actionLoading === 'reconnect_telegram' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Wifi className="h-3.5 w-3.5" />
+              )}
+              فحص وتثبيت الاتصال
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadStatus(false)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              تحديث الحالة
+            </button>
+          </div>
         </div>
       </div>
+
+      {connectionHealth?.lastErrorMessage && hasTelegramToken && liveTelegramEnabled && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs sm:text-sm font-bold text-amber-900">
+          ملاحظة اتصال تليجرام: {connectionHealth.lastErrorMessage}
+        </div>
+      )}
 
       {notice && (
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-3 text-xs sm:text-sm font-bold text-emerald-900">
@@ -778,11 +866,11 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
             </div>
           )}
 
-          {telegramWebhookUrl && (
+          {activeWebhookUrl && (
             <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
               Webhook الفعّال:{' '}
               <span className="font-mono-num font-bold" dir="ltr">
-                {telegramWebhookUrl}
+                {activeWebhookUrl}
               </span>
             </div>
           )}

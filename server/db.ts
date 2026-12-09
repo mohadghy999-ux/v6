@@ -802,6 +802,7 @@ const SQLITE_SCHEMA_SQL = `
     telegram_bot_token TEXT,
     telegram_bot_username TEXT,
     telegram_webhook_secret TEXT,
+    telegram_webhook_url TEXT,
     telegram_enabled INTEGER NOT NULL DEFAULT 0,
     telegram_sheikh_chat_id TEXT,
     telegram_group_chat_id TEXT,
@@ -1237,6 +1238,7 @@ const POSTGRES_SCHEMA_SQL = `
     telegram_bot_token TEXT,
     telegram_bot_username TEXT,
     telegram_webhook_secret TEXT,
+    telegram_webhook_url TEXT,
     telegram_enabled INTEGER NOT NULL DEFAULT 0,
     telegram_sheikh_chat_id TEXT,
     telegram_group_chat_id TEXT,
@@ -1288,6 +1290,7 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_bot_token TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_bot_username TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_webhook_secret TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_webhook_url TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_enabled INTEGER NOT NULL DEFAULT 0;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_sheikh_chat_id TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_group_chat_id TEXT;`);
@@ -1396,10 +1399,11 @@ export async function initDatabase(): Promise<void> {
       await pgClient.run(
         `INSERT INTO whatsapp_settings (
           id, connection_mode, daily_absence_enabled, daily_absence_hour, daily_absence_minute,
-          weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, updated_at
-        ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?)
+          weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, telegram_enabled, updated_at
+        ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?, ?)
         ON CONFLICT (id) DO NOTHING`,
         isServerlessRuntime() ? 'wa_me' : 'baileys',
+        process.env.TELEGRAM_BOT_TOKEN?.trim() ? 1 : 0,
         now
       );
 
@@ -1476,6 +1480,9 @@ export async function initDatabase(): Promise<void> {
   }
   if (!waCols.some((c) => c.name === 'telegram_webhook_secret')) {
     await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_webhook_secret TEXT;`);
+  }
+  if (!waCols.some((c) => c.name === 'telegram_webhook_url')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_webhook_url TEXT;`);
   }
   if (!waCols.some((c) => c.name === 'telegram_enabled')) {
     await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 0;`);
@@ -1634,9 +1641,10 @@ export async function initDatabase(): Promise<void> {
     await db.run(
       `INSERT INTO whatsapp_settings (
         id, connection_mode, daily_absence_enabled, daily_absence_hour, daily_absence_minute,
-        weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, telegram_group_chat_id, telegram_group_invite_link, updated_at
-      ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?, ?, ?)`,
+        weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, telegram_enabled, telegram_group_chat_id, telegram_group_invite_link, updated_at
+      ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?, ?, ?, ?)`,
       isServerlessRuntime() ? 'wa_me' : 'baileys',
+      process.env.TELEGRAM_BOT_TOKEN?.trim() ? 1 : 0,
       '-5257221189',
       'https://t.me/+HDiZSQu9EAdkYTZk',
       now

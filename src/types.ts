@@ -205,6 +205,20 @@ export interface LeaderboardPayload {
   };
 }
 
+export interface TelegramConnectionHealth {
+  connected: boolean;
+  mode: 'webhook' | 'polling' | 'disabled' | 'error';
+  botReachable: boolean;
+  webhookActive: boolean;
+  webhookUrl: string | null;
+  pollingActive: boolean;
+  pendingUpdateCount: number;
+  lastErrorMessage: string | null;
+  lastErrorDate: string | null;
+  checkedAt: string;
+  healedWebhook?: boolean;
+}
+
 export interface TelegramSettings {
   id: number;
   daily_absence_enabled: boolean;
@@ -216,6 +230,7 @@ export interface TelegramSettings {
   telegram_enabled: boolean;
   hasTelegramBotToken: boolean;
   telegram_bot_username: string;
+  telegram_webhook_url?: string | null;
   telegram_sheikh_chat_id: string;
   telegram_group_chat_id: string;
   telegram_group_invite_link: string;
@@ -242,7 +257,9 @@ export interface TelegramStatusPayload {
   runtime: {
     serverless: boolean;
     persistentStorageReady?: boolean;
+    cairoTime?: string;
   };
+  connectionHealth?: TelegramConnectionHealth;
   settings: TelegramSettings;
   parentStats: {
     telegramLinkedStudents: number;

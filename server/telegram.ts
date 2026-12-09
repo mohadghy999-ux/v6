@@ -131,11 +131,98 @@ function splitTelegramText(text: string, maxLen = 3900): string[] {
   return chunks;
 }
 
+export interface TelegramConnectionHealth {
+  connected: boolean;
+  mode: 'webhook' | 'polling' | 'disabled' | 'error';
+  botReachable: boolean;
+  webhookActive: boolean;
+  webhookUrl: string | null;
+  pollingActive: boolean;
+  pendingUpdateCount: number;
+  lastErrorMessage: string | null;
+  lastErrorDate: string | null;
+  checkedAt: string;
+  healedWebhook?: boolean;
+}
+
+interface TelegramWebhookInfoResult {
+  url?: string;
+  has_custom_certificate?: boolean;
+  pending_update_count?: number;
+  last_error_date?: number;
+  last_error_message?: string;
+}
+
+const CONNECTION_CACHE_TTL_MS = 45_000;
+let cachedHealth: { at: number; tokenHash: string; data: TelegramConnectionHealth } | null = null;
+let dailyRetryCooldownUntil = 0;
+let dailyRetryCooldownDate = '';
+let weeklyRetryCooldownUntil = 0;
+let weeklyRetryCooldownKey = '';
+
+let pollingRunning = false;
+let pollingStopRequested = false;
+let pollingOffset = 0;
+let pollingAbortController: AbortController | null = null;
+
+function tokenFingerprint(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex').slice(0, 16);
+}
+
+export function deriveDeterministicTelegramWebhookSecret(botToken: string): string {
+  return crypto
+    .createHmac('sha256', botToken.trim())
+    .update('emara_quran_telegram_webhook_v1')
+    .digest('hex')
+    .slice(0, 48);
+}
+
+export function getExpectedHttpsWebhookOrigin(
+  settings?: Partial<MessagingSettingsRow> | null,
+  requestOrigin?: string | null
+): string | null {
+  const reqOrig = (requestOrigin || '').trim().replace(/\/+$/, '');
+  if (reqOrig.startsWith('https://') && !/^https:\/\/(localhost|127\.0\.0\.1)\b/i.test(reqOrig)) {
+    return reqOrig;
+  }
+  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl.startsWith('https://') && !/^https:\/\/(localhost|127\.0\.0\.1)\b/i.test(envUrl)) {
+    return envUrl;
+  }
+  const savedWebhookUrl = typeof settings?.telegram_webhook_url === 'string' ? settings.telegram_webhook_url.trim() : '';
+  if (savedWebhookUrl.startsWith('https://')) {
+    try {
+      const parsed = new URL(savedWebhookUrl);
+      if (!/^(localhost|127\.0\.0\.1)$/i.test(parsed.hostname)) {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {
+      // Ignore invalid saved URL
+    }
+  }
+  return null;
+}
+
+function isRetryableTelegramFailure(status: number, description?: string, err?: unknown): boolean {
+  if (status === 429 || status >= 500 || status === 0) return true;
+  if (err && typeof err === 'object') {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|network|socket|timeout|aborted/i.test(msg)) {
+      return true;
+    }
+  }
+  if (description && /Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout/i.test(description)) {
+    return true;
+  }
+  return false;
+}
+
 async function callTelegramApi<T = unknown>(
   botToken: string,
   method: string,
   payload?: Record<string, unknown>,
-  timeoutMs = 10_000
+  timeoutMs = 15_000,
+  options?: { maxAttempts?: number; signal?: AbortSignal }
 ): Promise<T> {
   const cleanToken = botToken.trim();
   if (!validateTelegramBotTokenFormat(cleanToken)) {
@@ -145,22 +232,66 @@ async function callTelegramApi<T = unknown>(
     throw new Error('اسم عملية Telegram غير صالح.');
   }
   const url = `${TELEGRAM_API_ORIGIN}/bot${cleanToken}/${method}`;
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload ?? {}),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const data = (await resp.json().catch(() => null)) as {
-    ok?: boolean;
-    result?: T;
-    description?: string;
-    error_code?: number;
-  } | null;
-  if (!resp.ok || !data?.ok) {
-    throw new Error(data?.description || `Telegram API error (${resp.status})`);
+  const maxAttempts = options?.maxAttempts ?? 3;
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const combinedSignal = options?.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload ?? {}),
+        signal: combinedSignal,
+      });
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        result?: T;
+        description?: string;
+        error_code?: number;
+        parameters?: { retry_after?: number };
+      } | null;
+
+      if (resp.ok && data?.ok) {
+        return data.result as T;
+      }
+
+      const description = data?.description || `Telegram API error (${resp.status})`;
+      const err = new Error(description);
+      if (
+        attempt < maxAttempts &&
+        !options?.signal?.aborted &&
+        isRetryableTelegramFailure(resp.status, description)
+      ) {
+        const retryAfterSec = Number(data?.parameters?.retry_after || 0);
+        const delayMs =
+          retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 6000)
+            : Math.min(400 * attempt * attempt, 3000);
+        await new Promise((r) => setTimeout(r, delayMs));
+        lastError = err;
+        continue;
+      }
+      throw err;
+    } catch (err) {
+      if (options?.signal?.aborted) {
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+      const wrapped = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxAttempts && isRetryableTelegramFailure(0, wrapped.message, wrapped)) {
+        await new Promise((r) => setTimeout(r, Math.min(400 * attempt * attempt, 3000)));
+        lastError = wrapped;
+        continue;
+      }
+      throw wrapped;
+    }
   }
-  return data.result as T;
+
+  throw lastError || new Error('تعذر الاتصال بخوادم تليجرام.');
 }
 
 export async function resolveTelegramGroupInviteLink(
@@ -423,7 +554,7 @@ export async function configureTelegramBotAndWebhook(options: {
   const webhookSecret =
     settings.telegram_webhook_secret && settings.telegram_webhook_secret.trim().length >= 16
       ? settings.telegram_webhook_secret.trim()
-      : crypto.randomBytes(24).toString('hex');
+      : deriveDeterministicTelegramWebhookSecret(nextToken);
 
   const nextEnabled = options.enabled === undefined ? 1 : options.enabled ? 1 : 0;
 
@@ -431,15 +562,26 @@ export async function configureTelegramBotAndWebhook(options: {
   let webhookSet = false;
   let webhookWarning: string | undefined;
 
-  const trimmedOrigin = (options.originUrl || '').trim().replace(/\/+$/, '');
-  if (trimmedOrigin.startsWith('https://')) {
-    webhookUrl = `${trimmedOrigin}/api/telegram/webhook`;
+  const httpsOrigin = getExpectedHttpsWebhookOrigin(settings, options.originUrl);
+  if (httpsOrigin && nextEnabled) {
+    webhookUrl = `${httpsOrigin}/api/telegram/webhook`;
     await callTelegramApi(nextToken, 'setWebhook', {
       url: webhookUrl,
       secret_token: webhookSecret,
       allowed_updates: ['message'],
+      drop_pending_updates: false,
     });
     webhookSet = true;
+    stopTelegramPollingLoop();
+  } else if (!isServerlessRuntime() && nextEnabled) {
+    // Dedicated local/HTTP server without HTTPS webhook: switch cleanly to persistent long-polling
+    await callTelegramApi(nextToken, 'deleteWebhook', { drop_pending_updates: false }).catch(() => undefined);
+    webhookUrl = null;
+    webhookSet = false;
+    webhookWarning =
+      'تم حفظ التوكن وتفعيل البوت في وضع الاتصال المستمر المباشر (Long Polling) لأن الخادم يعمل بدون HTTPS عام.';
+  } else if (!nextEnabled) {
+    webhookWarning = 'تم حفظ الإعدادات. البوت موقوف مؤقتاً حتى تقوم بتفعيله.';
   } else {
     webhookWarning =
       'تم حفظ التوكن والتحقق من البوت بنجاح، لكن تفعيل Webhook التلقائي يتطلب رابط HTTPS عام (مثل النشر على Vercel أو دومين بشهادة SSL).';
@@ -459,6 +601,7 @@ export async function configureTelegramBotAndWebhook(options: {
        telegram_bot_token = ?,
        telegram_bot_username = ?,
        telegram_webhook_secret = ?,
+       telegram_webhook_url = ?,
        telegram_enabled = ?,
        telegram_sheikh_chat_id = ?,
        telegram_group_chat_id = ?,
@@ -468,12 +611,18 @@ export async function configureTelegramBotAndWebhook(options: {
     nextToken,
     botUsername,
     webhookSecret,
+    webhookUrl,
     nextEnabled,
     nextSheikhChatId,
     nextGroupChatId,
     nextGroupInviteLink,
     now
   );
+
+  cachedHealth = null;
+  if (nextEnabled && !webhookSet && !isServerlessRuntime()) {
+    startTelegramPollingLoop();
+  }
 
   if (!nextGroupInviteLink && nextGroupChatId) {
     await resolveTelegramGroupInviteLink(
@@ -493,7 +642,9 @@ export async function configureTelegramBotAndWebhook(options: {
     action: 'telegram_bot_configured',
     targetType: 'telegram_bot',
     targetId: botUsername,
-    details: `البوت: @${botUsername} | الجروب: ${nextGroupChatId || 'غير محدد'} | Webhook: ${webhookSet ? webhookUrl : 'في انتظار رابط HTTPS'}`,
+    details: `البوت: @${botUsername} | الجروب: ${nextGroupChatId || 'غير محدد'} | الاتصال: ${
+      webhookSet ? webhookUrl : !isServerlessRuntime() && nextEnabled ? 'Long Polling مستمر' : 'في انتظار رابط HTTPS'
+    }`,
   });
 
   broadcastCommunityEvent('platform:data_changed', { reason: 'telegram_bot_configured' });
@@ -510,14 +661,286 @@ export async function configureTelegramBotAndWebhook(options: {
 
 export async function verifyTelegramWebhookSecret(headerSecret?: string): Promise<boolean> {
   const settings = await getMessagingSettings();
-  const expected = (settings.telegram_webhook_secret || '').trim();
-  if (!expected) return true;
+  const expectedStored = (settings.telegram_webhook_secret || '').trim();
+  const botToken = getEffectiveTelegramBotToken(settings);
+  const expectedDeterministic = botToken && validateTelegramBotTokenFormat(botToken)
+    ? deriveDeterministicTelegramWebhookSecret(botToken)
+    : '';
+
+  if (!expectedStored && !expectedDeterministic) return true;
   const provided = String(headerSecret || '').trim();
   if (!provided) return false;
-  const bufA = Buffer.from(expected, 'utf8');
-  const bufB = Buffer.from(provided, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+
+  const candidates = [expectedStored, expectedDeterministic].filter(Boolean);
+  for (const candidate of candidates) {
+    const bufA = Buffer.from(candidate, 'utf8');
+    const bufB = Buffer.from(provided, 'utf8');
+    if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function checkAndHealTelegramConnection(options?: {
+  originUrl?: string | null;
+  forceRefresh?: boolean;
+  allowHeal?: boolean;
+}): Promise<TelegramConnectionHealth> {
+  const settings = await getMessagingSettings();
+  const botToken = getEffectiveTelegramBotToken(settings);
+  const nowIso = new Date().toISOString();
+
+  if (!botToken || !validateTelegramBotTokenFormat(botToken)) {
+    return {
+      connected: false,
+      mode: 'disabled',
+      botReachable: false,
+      webhookActive: false,
+      webhookUrl: null,
+      pollingActive: false,
+      pendingUpdateCount: 0,
+      lastErrorMessage: botToken ? 'صيغة توكن بوت تليجرام غير صالحة.' : 'لم يتم إدخال توكن البوت بعد.',
+      lastErrorDate: null,
+      checkedAt: nowIso,
+    };
+  }
+
+  const fp = tokenFingerprint(botToken);
+  if (
+    !options?.forceRefresh &&
+    cachedHealth &&
+    cachedHealth.tokenHash === fp &&
+    Date.now() - cachedHealth.at < CONNECTION_CACHE_TTL_MS
+  ) {
+    return {
+      ...cachedHealth.data,
+      pollingActive: pollingRunning,
+    };
+  }
+
+  try {
+    const [me, initialWebhookInfo] = await Promise.all([
+      callTelegramApi<{ id: number; username?: string }>(botToken, 'getMe', {}, 8_000, { maxAttempts: 2 }),
+      callTelegramApi<TelegramWebhookInfoResult>(botToken, 'getWebhookInfo', {}, 8_000, { maxAttempts: 2 }),
+    ]);
+
+    let webhookInfo = initialWebhookInfo;
+    let healedWebhook = false;
+
+    if (me?.username && me.username !== settings.telegram_bot_username) {
+      await db
+        .run(
+          'UPDATE whatsapp_settings SET telegram_bot_username = ?, updated_at = ? WHERE id = 1',
+          me.username,
+          nowIso
+        )
+        .catch(() => undefined);
+    }
+
+    const expectedHttpsOrigin = getExpectedHttpsWebhookOrigin(settings, options?.originUrl);
+    const expectedWebhookUrl = expectedHttpsOrigin ? `${expectedHttpsOrigin}/api/telegram/webhook` : null;
+    const currentWebhookUrl = (webhookInfo?.url || '').trim() || null;
+
+    if (options?.allowHeal !== false && settings.telegram_enabled) {
+      if (expectedWebhookUrl) {
+        const hasRecentError =
+          Boolean(webhookInfo?.last_error_message) &&
+          typeof webhookInfo?.last_error_date === 'number' &&
+          Date.now() / 1000 - webhookInfo.last_error_date < 3600;
+        const needsRebind = currentWebhookUrl !== expectedWebhookUrl || hasRecentError;
+
+        if (needsRebind) {
+          const secret =
+            (settings.telegram_webhook_secret || '').trim() ||
+            deriveDeterministicTelegramWebhookSecret(botToken);
+          await callTelegramApi(
+            botToken,
+            'setWebhook',
+            {
+              url: expectedWebhookUrl,
+              secret_token: secret,
+              allowed_updates: ['message'],
+              drop_pending_updates: false,
+            },
+            10_000,
+            { maxAttempts: 2 }
+          ).catch(() => undefined);
+
+          await db
+            .run(
+              `UPDATE whatsapp_settings
+               SET telegram_webhook_url = ?, telegram_webhook_secret = ?, updated_at = ?
+               WHERE id = 1`,
+              expectedWebhookUrl,
+              secret,
+              nowIso
+            )
+            .catch(() => undefined);
+
+          webhookInfo = await callTelegramApi<TelegramWebhookInfoResult>(
+            botToken,
+            'getWebhookInfo',
+            {},
+            8_000,
+            { maxAttempts: 1 }
+          ).catch(() => webhookInfo);
+          healedWebhook = true;
+        }
+        stopTelegramPollingLoop();
+      } else if (!isServerlessRuntime()) {
+        // Dedicated server without HTTPS webhook: ensure polling is alive
+        if (currentWebhookUrl) {
+          await callTelegramApi(botToken, 'deleteWebhook', { drop_pending_updates: false }).catch(
+            () => undefined
+          );
+          webhookInfo = { ...webhookInfo, url: '' };
+        }
+        startTelegramPollingLoop();
+      }
+    }
+
+    const finalWebhookUrl = (webhookInfo?.url || '').trim() || null;
+    const webhookActive = Boolean(finalWebhookUrl);
+    const lastErrorDate =
+      typeof webhookInfo?.last_error_date === 'number'
+        ? new Date(webhookInfo.last_error_date * 1000).toISOString()
+        : null;
+    const lastErrorMessage = webhookInfo?.last_error_message?.trim() || null;
+
+    const mode: TelegramConnectionHealth['mode'] = !settings.telegram_enabled
+      ? 'disabled'
+      : webhookActive
+      ? 'webhook'
+      : pollingRunning
+      ? 'polling'
+      : 'error';
+
+    const connected = Boolean(
+      settings.telegram_enabled &&
+        (webhookActive || pollingRunning || (!isServerlessRuntime() && Boolean(me?.username)))
+    );
+
+    const health: TelegramConnectionHealth = {
+      connected,
+      mode,
+      botReachable: Boolean(me?.username),
+      webhookActive,
+      webhookUrl: finalWebhookUrl,
+      pollingActive: pollingRunning,
+      pendingUpdateCount: Number(webhookInfo?.pending_update_count || 0),
+      lastErrorMessage,
+      lastErrorDate,
+      checkedAt: nowIso,
+      ...(healedWebhook ? { healedWebhook: true } : {}),
+    };
+
+    cachedHealth = { at: Date.now(), tokenHash: fp, data: health };
+    return health;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const fallback: TelegramConnectionHealth = {
+      connected: pollingRunning,
+      mode: pollingRunning ? 'polling' : 'error',
+      botReachable: false,
+      webhookActive: false,
+      webhookUrl: settings.telegram_webhook_url || null,
+      pollingActive: pollingRunning,
+      pendingUpdateCount: 0,
+      lastErrorMessage: msg,
+      lastErrorDate: nowIso,
+      checkedAt: nowIso,
+    };
+    cachedHealth = { at: Date.now() - CONNECTION_CACHE_TTL_MS + 10_000, tokenHash: fp, data: fallback };
+    return fallback;
+  }
+}
+
+async function runTelegramPollingTick(): Promise<void> {
+  while (!pollingStopRequested) {
+    try {
+      const settings = await getMessagingSettings();
+      const botToken = getEffectiveTelegramBotToken(settings);
+      if (!settings.telegram_enabled || !botToken || !validateTelegramBotTokenFormat(botToken)) {
+        await new Promise((r) => setTimeout(r, 8_000));
+        continue;
+      }
+
+      // If an HTTPS webhook URL is configured and expected, yield to webhook mode
+      const expectedHttps = getExpectedHttpsWebhookOrigin(settings, null);
+      if (expectedHttps) {
+        await new Promise((r) => setTimeout(r, 15_000));
+        continue;
+      }
+
+      pollingAbortController = new AbortController();
+      const updates = await callTelegramApi<Array<{ update_id: number; message?: TelegramWebhookMessage }>>(
+        botToken,
+        'getUpdates',
+        {
+          offset: pollingOffset,
+          timeout: 20,
+          allowed_updates: ['message'],
+        },
+        28_000,
+        { maxAttempts: 1, signal: pollingAbortController.signal }
+      );
+      pollingAbortController = null;
+
+      if (Array.isArray(updates) && updates.length > 0) {
+        for (const upd of updates) {
+          if (typeof upd.update_id === 'number' && upd.update_id >= pollingOffset) {
+            pollingOffset = upd.update_id + 1;
+          }
+          await handleTelegramWebhookUpdate(upd).catch(async (err) => {
+            await logTechnical(
+              'warn',
+              'telegram_polling_update',
+              'تعذر معالجة رسالة واردة عبر بوت تليجرام',
+              err instanceof Error ? err.message : String(err)
+            ).catch(() => undefined);
+          });
+        }
+      }
+    } catch (err) {
+      pollingAbortController = null;
+      if (pollingStopRequested) break;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/terminated by other getUpdates/i.test(msg) || /Conflict/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 15_000));
+      } else if (/can't use getUpdates method while webhook is active/i.test(msg)) {
+        const settings = await getMessagingSettings().catch(() => null);
+        const botToken = getEffectiveTelegramBotToken(settings);
+        const expectedHttps = getExpectedHttpsWebhookOrigin(settings, null);
+        if (botToken && !expectedHttps) {
+          await callTelegramApi(botToken, 'deleteWebhook', { drop_pending_updates: false }).catch(
+            () => undefined
+          );
+        }
+        await new Promise((r) => setTimeout(r, 4_000));
+      } else {
+        await new Promise((r) => setTimeout(r, 5_000));
+      }
+    }
+  }
+}
+
+export function startTelegramPollingLoop(): void {
+  if (isServerlessRuntime() || pollingRunning) return;
+  pollingStopRequested = false;
+  pollingRunning = true;
+  void runTelegramPollingTick().finally(() => {
+    pollingRunning = false;
+    pollingAbortController = null;
+  });
+}
+
+export function stopTelegramPollingLoop(): void {
+  pollingStopRequested = true;
+  if (pollingAbortController) {
+    pollingAbortController.abort();
+    pollingAbortController = null;
+  }
 }
 
 function buildPhoneMatchKeys(raw: string | null | undefined): Set<string> {
@@ -1159,6 +1582,18 @@ export async function sendTelegramDailyAbsenceReports(options?: {
         failedCount: 0,
       };
     }
+    if (dailyRetryCooldownDate === todayCairo && Date.now() < dailyRetryCooldownUntil) {
+      return {
+        executed: false,
+        skippedReason: 'في انتظار إعادة المحاولة التلقائية بعد تعذر الإرسال السابق.',
+        date: todayCairo,
+        groupSent: false,
+        sheikhSent: false,
+        parentAlertsSent: 0,
+        generalAlertsSent: 0,
+        failedCount: 0,
+      };
+    }
   }
 
   if (!groupChatId) {
@@ -1174,110 +1609,161 @@ export async function sendTelegramDailyAbsenceReports(options?: {
     };
   }
 
-  const report = await buildDailyAbsenceReport(settings);
-
-  // If today is an official holiday and this is an automatic scheduled run, notify the group with the holiday notice & mark done
-  if (report.holidayTitle && !options?.force) {
-    const holidayRes = await sendTelegramGroupNotification({
-      title: `إجازة رسمية اليوم (${todayCairo})`,
-      body: `📌 اليوم مسجل كعطلة رسمية: *${report.holidayTitle}*.\nلا يوجد تسجيل غياب تلقائي اليوم، وكل عام وأنتم بخير 🌿`,
-      targetLabel: 'جميع الطلاب والمعلمين',
-      actorLabel: 'النظام التلقائي',
-    });
-    if (holidayRes.sent) {
-      await db.run(
-        'UPDATE whatsapp_settings SET telegram_last_daily_absence_date = ?, updated_at = ? WHERE id = 1',
-        todayCairo,
-        new Date().toISOString()
-      );
+  // Atomic optimistic claim for scheduled runs so concurrent requests/tabs never double-send
+  const previousSentDate = settings.telegram_last_daily_absence_date || null;
+  if (!options?.force) {
+    const claim = await db.run(
+      `UPDATE whatsapp_settings
+       SET telegram_last_daily_absence_date = ?, updated_at = ?
+       WHERE id = 1 AND COALESCE(telegram_last_daily_absence_date, '') != ?`,
+      todayCairo,
+      new Date().toISOString(),
+      todayCairo
+    );
+    if (claim.changes === 0) {
+      return {
+        executed: false,
+        skippedReason: 'تم إرسال تقارير الغياب عبر تليجرام لهذا اليوم مسبقاً.',
+        date: todayCairo,
+        groupSent: false,
+        sheikhSent: false,
+        parentAlertsSent: 0,
+        generalAlertsSent: 0,
+        failedCount: 0,
+      };
     }
+  }
+
+  const releaseDailyClaim = async () => {
+    if (!options?.force) {
+      dailyRetryCooldownDate = todayCairo;
+      dailyRetryCooldownUntil = Date.now() + 3 * 60_000;
+      await db
+        .run(
+          'UPDATE whatsapp_settings SET telegram_last_daily_absence_date = ?, updated_at = ? WHERE id = 1',
+          previousSentDate,
+          new Date().toISOString()
+        )
+        .catch(() => undefined);
+    }
+  };
+
+  try {
+    const report = await buildDailyAbsenceReport(settings);
+
+    // If today is an official holiday and this is an automatic scheduled run, notify the group with the holiday notice & keep claimed
+    if (report.holidayTitle && !options?.force) {
+      const holidayRes = await sendTelegramGroupNotification({
+        title: `إجازة رسمية اليوم (${todayCairo})`,
+        body: `📌 اليوم مسجل كعطلة رسمية: *${report.holidayTitle}*.\nلا يوجد تسجيل غياب تلقائي اليوم، وكل عام وأنتم بخير 🌿`,
+        targetLabel: 'جميع الطلاب والمعلمين',
+        actorLabel: 'النظام التلقائي',
+      });
+      if (!holidayRes.sent) {
+        await releaseDailyClaim();
+      }
+      return {
+        executed: holidayRes.sent,
+        skippedReason: `اليوم عطلة رسمية: ${report.holidayTitle}`,
+        date: todayCairo,
+        groupSent: holidayRes.sent,
+        sheikhSent: false,
+        parentAlertsSent: 0,
+        generalAlertsSent: holidayRes.sent ? 1 : 0,
+        failedCount: holidayRes.sent ? 0 : 1,
+        error: holidayRes.error,
+      };
+    }
+
+    let groupSent = false;
+    let generalAlertsSent = 0;
+    let failedCount = 0;
+    let firstError: string | undefined;
+
+    // Fetch today's recent general broadcasts safely (Postgres & SQLite compatible GROUP BY)
+    let recentBroadcasts: Array<{ title: string; body: string; target_role: string | null }> = [];
+    try {
+      recentBroadcasts = await db.all<{ title: string; body: string; target_role: string | null }>(
+        `SELECT title, body, target_role
+         FROM notifications
+         WHERE substr(created_at, 1, 10) = ? AND target_role IN ('student', 'teacher')
+         GROUP BY title, body, target_role
+         ORDER BY MAX(id) DESC
+         LIMIT 3`,
+        todayCairo
+      );
+    } catch (broadcastErr) {
+      await logTechnical(
+        'warn',
+        'telegram_daily_broadcast_lookup',
+        'تعذر جلب التنبيهات العامة المرافقة لقائمة الغياب اليومي',
+        broadcastErr instanceof Error ? broadcastErr.message : String(broadcastErr)
+      ).catch(() => undefined);
+    }
+
+    let groupReportText = report.message;
+    if (recentBroadcasts.length > 0) {
+      const alertLines = recentBroadcasts.map((n) => `• *${n.title}*: ${n.body}`);
+      groupReportText += `\n\n📢 *التنبيهات العامة لليوم:*\n${alertLines.join('\n')}`;
+      generalAlertsSent = recentBroadcasts.length;
+    }
+
+    // Send daily absence list + general alerts ONLY to TELEGRAM_GROUP_CHAT_ID
+    const res = await sendTelegramMessage({
+      botToken,
+      chatId: groupChatId,
+      text: groupReportText,
+    });
+    await logMessagingMessage({
+      jobType: 'telegram_daily_absence_group',
+      recipient: `tg:${groupChatId}`,
+      recipientName: 'جروب التليجرام الرسمي (الغياب اليومي)',
+      messageBody: groupReportText,
+      status: res.ok ? 'sent' : 'failed',
+      errorMessage: res.error,
+    }).catch(() => undefined);
+
+    if (res.ok) {
+      groupSent = true;
+      dailyRetryCooldownDate = '';
+      dailyRetryCooldownUntil = 0;
+    } else {
+      failedCount++;
+      firstError = res.error;
+      await releaseDailyClaim();
+    }
+
+    if (groupSent) {
+      await logAudit({
+        actorType: options?.force ? 'sheikh' : 'system',
+        actorLabel: options?.actorLabel || 'مجدول تليجرام اليومي',
+        action: 'telegram_daily_absence_sent',
+        targetType: 'telegram_daily',
+        details: `التاريخ: ${todayCairo} | تم إرسال قائمة الغياب اليومي إلى جروب التليجرام فقط`,
+      }).catch(() => undefined);
+    } else if (failedCount > 0) {
+      await logTechnical('warn', 'telegram_daily_absence', 'فشل إرسال قائمة الغياب اليومي إلى جروب التليجرام', firstError).catch(() => undefined);
+    }
+
     return {
-      executed: holidayRes.sent,
-      skippedReason: `اليوم عطلة رسمية: ${report.holidayTitle}`,
+      executed: groupSent,
+      skippedReason: undefined,
       date: todayCairo,
-      groupSent: holidayRes.sent,
+      groupSent,
       sheikhSent: false,
       parentAlertsSent: 0,
-      generalAlertsSent: holidayRes.sent ? 1 : 0,
-      failedCount: holidayRes.sent ? 0 : 1,
-      error: holidayRes.error,
+      generalAlertsSent,
+      failedCount,
+      error: firstError,
     };
-  }
-
-  let groupSent = false;
-  let generalAlertsSent = 0;
-  let failedCount = 0;
-  let firstError: string | undefined;
-
-  // Fetch today's recent general broadcasts (if any) to append/ensure they are sent to the group
-  const recentBroadcasts = await db.all<{ title: string; body: string; target_role: string | null }>(
-    `SELECT DISTINCT title, body, target_role
-     FROM notifications
-     WHERE substr(created_at, 1, 10) = ? AND target_role IN ('student', 'teacher')
-     ORDER BY id DESC
-     LIMIT 3`,
-    todayCairo
-  );
-
-  let groupReportText = report.message;
-  if (recentBroadcasts.length > 0) {
-    const alertLines = recentBroadcasts.map((n) => `• *${n.title}*: ${n.body}`);
-    groupReportText += `\n\n📢 *التنبيهات العامة لليوم:*\n${alertLines.join('\n')}`;
-    generalAlertsSent = recentBroadcasts.length;
-  }
-
-  // Send daily absence list + general alerts ONLY to TELEGRAM_GROUP_CHAT_ID
-  const res = await sendTelegramMessage({
-    botToken,
-    chatId: groupChatId,
-    text: groupReportText,
-  });
-  await logMessagingMessage({
-    jobType: 'telegram_daily_absence_group',
-    recipient: `tg:${groupChatId}`,
-    recipientName: 'جروب التليجرام الرسمي (الغياب اليومي)',
-    messageBody: groupReportText,
-    status: res.ok ? 'sent' : 'failed',
-    errorMessage: res.error,
-  });
-  if (res.ok) {
-    groupSent = true;
-  } else {
-    failedCount++;
-    firstError = res.error;
-  }
-
-  if (!options?.force && groupSent) {
-    await db.run(
-      'UPDATE whatsapp_settings SET telegram_last_daily_absence_date = ?, updated_at = ? WHERE id = 1',
-      todayCairo,
-      new Date().toISOString()
+  } catch (err) {
+    await releaseDailyClaim();
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await logTechnical('error', 'telegram_daily_absence', 'خطأ أثناء تحضير أو إرسال تقرير الغياب اليومي', errMsg).catch(
+      () => undefined
     );
+    throw err;
   }
-
-  if (groupSent) {
-    await logAudit({
-      actorType: options?.force ? 'sheikh' : 'system',
-      actorLabel: options?.actorLabel || 'مجدول تليجرام اليومي',
-      action: 'telegram_daily_absence_sent',
-      targetType: 'telegram_daily',
-      details: `التاريخ: ${todayCairo} | تم إرسال قائمة الغياب اليومي إلى جروب التليجرام فقط`,
-    });
-  } else if (failedCount > 0) {
-    await logTechnical('warn', 'telegram_daily_absence', 'فشل إرسال قائمة الغياب اليومي إلى جروب التليجرام', firstError);
-  }
-
-  return {
-    executed: groupSent,
-    skippedReason: undefined,
-    date: todayCairo,
-    groupSent,
-    sheikhSent: false,
-    parentAlertsSent: 0,
-    generalAlertsSent,
-    failedCount,
-    error: firstError,
-  };
 }
 
 export async function sendTelegramWeeklyReportsToParents(options?: {
@@ -1364,6 +1850,17 @@ export async function sendTelegramWeeklyReportsToParents(options?: {
         errors: [],
       };
     }
+    if (weeklyRetryCooldownKey === weekKey && Date.now() < weeklyRetryCooldownUntil) {
+      return {
+        executed: false,
+        skippedReason: 'في انتظار إعادة المحاولة التلقائية للتقرير الأسبوعي.',
+        weekKey,
+        totalLinked: 0,
+        sentCount: 0,
+        failedCount: 0,
+        errors: [],
+      };
+    }
   }
 
   const students = options?.onlyStudentId
@@ -1406,98 +1903,143 @@ export async function sendTelegramWeeklyReportsToParents(options?: {
     };
   }
 
-  const built = await buildAllWeeklyStudentReportsMap(options?.onlyStudentId);
-
-  let sentCount = 0;
-  let failedCount = 0;
-  const errors: Array<{ studentName: string; error: string }> = [];
-
-  const linkedStudents = students.filter((st) => Boolean(st.telegram_chat_id && built.reportsByStudentId[st.id]));
-  const BATCH_SIZE = 5;
-
-  for (let i = 0; i < linkedStudents.length; i += BATCH_SIZE) {
-    const chunk = linkedStudents.slice(i, i + BATCH_SIZE);
-    const results = await Promise.all(
-      chunk.map(async (st) => {
-        const chatId = st.telegram_chat_id!.trim();
-        const message = built.reportsByStudentId[st.id].message;
-        const recipientLabel =
-          st.parent_relation === 'الطالب نفسه'
-            ? `تليجرام: ${st.full_name}`
-            : `تليجرام: ${st.parent_relation || 'ولي أمر'} ${st.full_name}`;
-        const res = await sendTelegramMessage({
-          botToken,
-          chatId,
-          text: message,
-        });
-        await logMessagingMessage({
-          jobType: options?.onlyStudentId ? 'telegram_student_instant_report' : 'telegram_weekly_parent_report',
-          recipient: `tg:${chatId}`,
-          recipientName: recipientLabel,
-          studentId: st.id,
-          messageBody: message,
-          status: res.ok ? 'sent' : 'failed',
-          errorMessage: res.error,
-        });
-        return { st, res };
-      })
+  const previousWeekKey = settings.telegram_last_weekly_report_week_key || null;
+  if (!options?.force && !options?.onlyStudentId) {
+    const claim = await db.run(
+      `UPDATE whatsapp_settings
+       SET telegram_last_weekly_report_week_key = ?, updated_at = ?
+       WHERE id = 1 AND COALESCE(telegram_last_weekly_report_week_key, '') != ?`,
+      weekKey,
+      new Date().toISOString(),
+      weekKey
     );
+    if (claim.changes === 0) {
+      return {
+        executed: false,
+        skippedReason: 'تم إرسال تقارير تليجرام لهذا الأسبوع بالفعل.',
+        weekKey,
+        totalLinked: 0,
+        sentCount: 0,
+        failedCount: 0,
+        errors: [],
+      };
+    }
+  }
 
-    for (const { st, res } of results) {
-      if (res.ok) {
-        sentCount++;
-      } else {
-        failedCount++;
-        errors.push({ studentName: st.full_name, error: res.error || 'فشل الإرسال على تليجرام' });
+  const releaseWeeklyClaim = async () => {
+    if (!options?.force && !options?.onlyStudentId) {
+      weeklyRetryCooldownKey = weekKey;
+      weeklyRetryCooldownUntil = Date.now() + 5 * 60_000;
+      await db
+        .run(
+          'UPDATE whatsapp_settings SET telegram_last_weekly_report_week_key = ?, updated_at = ? WHERE id = 1',
+          previousWeekKey,
+          new Date().toISOString()
+        )
+        .catch(() => undefined);
+    }
+  };
+
+  try {
+    const built = await buildAllWeeklyStudentReportsMap(options?.onlyStudentId);
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const errors: Array<{ studentName: string; error: string }> = [];
+
+    const linkedStudents = students.filter((st) => Boolean(st.telegram_chat_id && built.reportsByStudentId[st.id]));
+    const BATCH_SIZE = 5;
+
+    for (let i = 0; i < linkedStudents.length; i += BATCH_SIZE) {
+      const chunk = linkedStudents.slice(i, i + BATCH_SIZE);
+      const results = await Promise.all(
+        chunk.map(async (st) => {
+          const chatId = st.telegram_chat_id!.trim();
+          const message = built.reportsByStudentId[st.id].message;
+          const recipientLabel =
+            st.parent_relation === 'الطالب نفسه'
+              ? `تليجرام: ${st.full_name}`
+              : `تليجرام: ${st.parent_relation || 'ولي أمر'} ${st.full_name}`;
+          const res = await sendTelegramMessage({
+            botToken,
+            chatId,
+            text: message,
+          });
+          await logMessagingMessage({
+            jobType: options?.onlyStudentId ? 'telegram_student_instant_report' : 'telegram_weekly_parent_report',
+            recipient: `tg:${chatId}`,
+            recipientName: recipientLabel,
+            studentId: st.id,
+            messageBody: message,
+            status: res.ok ? 'sent' : 'failed',
+            errorMessage: res.error,
+          }).catch(() => undefined);
+          return { st, res };
+        })
+      );
+
+      for (const { st, res } of results) {
+        if (res.ok) {
+          sentCount++;
+        } else {
+          failedCount++;
+          errors.push({ studentName: st.full_name, error: res.error || 'فشل الإرسال على تليجرام' });
+        }
+      }
+
+      if (i + BATCH_SIZE < linkedStudents.length) {
+        await new Promise((r) => setTimeout(r, 120));
       }
     }
 
-    if (i + BATCH_SIZE < linkedStudents.length) {
-      await new Promise((r) => setTimeout(r, 120));
+    if (!options?.force && !options?.onlyStudentId && sentCount === 0 && failedCount > 0) {
+      await releaseWeeklyClaim();
+    } else if (sentCount > 0) {
+      weeklyRetryCooldownKey = '';
+      weeklyRetryCooldownUntil = 0;
     }
-  }
 
-  if (!options?.force && !options?.onlyStudentId && (sentCount > 0 || linkedStudents.length === 0)) {
-    await db.run(
-      'UPDATE whatsapp_settings SET telegram_last_weekly_report_week_key = ?, updated_at = ? WHERE id = 1',
+    await logAudit({
+      actorType: options?.force ? 'sheikh' : 'system',
+      actorLabel: options?.actorLabel || 'مجدول التقارير الأسبوعية على تليجرام',
+      action: 'telegram_weekly_reports_sent',
+      targetType: 'telegram_weekly',
+      details: `الأسبوع: ${weekKey} | تم الإرسال: ${sentCount} | فشل: ${failedCount}`,
+    }).catch(() => undefined);
+
+    if (failedCount > 0) {
+      await logTechnical(
+        'warn',
+        'telegram_weekly_parents',
+        `تعذر إرسال ${failedCount} من تقارير تليجرام`,
+        errors
+          .slice(0, 5)
+          .map((e) => `${e.studentName}: ${e.error}`)
+          .join(' | ')
+      ).catch(() => undefined);
+    }
+
+    return {
+      executed: sentCount > 0 || (failedCount === 0 && linkedStudents.length === 0),
+      skippedReason:
+        linkedStudents.length === 0 ? 'لا يوجد أولياء أمور مربوطون ببوت تليجرام بعد.' : undefined,
       weekKey,
-      new Date().toISOString()
-    );
+      totalLinked: linkedStudents.length,
+      sentCount,
+      failedCount,
+      errors,
+    };
+  } catch (err) {
+    await releaseWeeklyClaim();
+    throw err;
   }
-
-  await logAudit({
-    actorType: options?.force ? 'sheikh' : 'system',
-    actorLabel: options?.actorLabel || 'مجدول التقارير الأسبوعية على تليجرام',
-    action: 'telegram_weekly_reports_sent',
-    targetType: 'telegram_weekly',
-    details: `الأسبوع: ${weekKey} | تم الإرسال: ${sentCount} | فشل: ${failedCount}`,
-  });
-
-  if (failedCount > 0) {
-    await logTechnical(
-      'warn',
-      'telegram_weekly_parents',
-      `تعذر إرسال ${failedCount} من تقارير تليجرام`,
-      errors
-        .slice(0, 5)
-        .map((e) => `${e.studentName}: ${e.error}`)
-        .join(' | ')
-    ).catch(() => undefined);
-  }
-
-  return {
-    executed: sentCount > 0 || (failedCount === 0 && linkedStudents.length === 0),
-    skippedReason:
-      linkedStudents.length === 0 ? 'لا يوجد أولياء أمور مربوطون ببوت تليجرام بعد.' : undefined,
-    weekKey,
-    totalLinked: linkedStudents.length,
-    sentCount,
-    failedCount,
-    errors,
-  };
 }
 
-export async function getTelegramStatusPayload() {
+export async function getTelegramStatusPayload(options?: {
+  originUrl?: string | null;
+  checkConnection?: boolean;
+  forceConnectionCheck?: boolean;
+}) {
   const settings = await getMessagingSettings();
   const logs = await db.all<Record<string, unknown>>(
     `SELECT id, job_type, recipient, recipient_name, student_id, message_body, status, error_message, sent_at
@@ -1520,12 +2062,25 @@ export async function getTelegramStatusPayload() {
   const effectiveBotToken = Boolean(getEffectiveTelegramBotToken(settings));
   const effectiveGroupChatId = getEffectiveTelegramGroupChatId(settings);
   const hasEnvGroupChatId = Boolean(process.env.TELEGRAM_GROUP_CHAT_ID?.trim());
+  const cairo = getCairoHourMinute();
+  const cairoTime = `${cairo.dateStr} (${formatCairoTime12Ar(cairo.hour, cairo.minute)})`;
+
+  let connectionHealth: TelegramConnectionHealth | undefined;
+  if (options?.checkConnection !== false) {
+    connectionHealth = await checkAndHealTelegramConnection({
+      originUrl: options?.originUrl,
+      forceRefresh: options?.forceConnectionCheck,
+      allowHeal: true,
+    });
+  }
 
   return {
     runtime: {
       serverless: isServerlessRuntime(),
       persistentStorageReady: isPersistentStorageReady(),
+      cairoTime,
     },
+    connectionHealth,
     settings: {
       id: settings.id,
       daily_absence_enabled: Boolean(settings.daily_absence_enabled),
@@ -1537,6 +2092,7 @@ export async function getTelegramStatusPayload() {
       telegram_enabled: Boolean(settings.telegram_enabled),
       hasTelegramBotToken: effectiveBotToken,
       telegram_bot_username: settings.telegram_bot_username || '',
+      telegram_webhook_url: settings.telegram_webhook_url || null,
       telegram_sheikh_chat_id: settings.telegram_sheikh_chat_id || '',
       telegram_group_chat_id: settings.telegram_group_chat_id || DEFAULT_TELEGRAM_GROUP_CHAT_ID,
       telegram_group_invite_link: settings.telegram_group_invite_link || DEFAULT_TELEGRAM_GROUP_INVITE_LINK,
@@ -1556,7 +2112,7 @@ export async function getTelegramStatusPayload() {
 
 let tgTickRunning = false;
 
-export async function runScheduledTelegramCron(): Promise<{
+export async function runScheduledTelegramCron(options?: { originUrl?: string | null }): Promise<{
   enabled: boolean;
   configured: boolean;
   cairoTime: string;
@@ -1595,8 +2151,53 @@ export async function runScheduledTelegramCron(): Promise<{
 
   tgTickRunning = true;
   try {
-    const dailyAbsence = await sendTelegramDailyAbsenceReports({ force: false });
-    const weeklyReports = await sendTelegramWeeklyReportsToParents({ force: false });
+    // Keep Telegram webhook / polling connection healthy automatically
+    await checkAndHealTelegramConnection({
+      originUrl: options?.originUrl,
+      forceRefresh: false,
+      allowHeal: true,
+    }).catch(() => undefined);
+
+    let dailyAbsence: Awaited<ReturnType<typeof sendTelegramDailyAbsenceReports>> | null = null;
+    try {
+      dailyAbsence = await sendTelegramDailyAbsenceReports({ force: false });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await logTechnical('error', 'telegram_cron_daily', 'فشل تشغيل الإرسال التلقائي للغياب اليومي', msg).catch(
+        () => undefined
+      );
+      dailyAbsence = {
+        executed: false,
+        skippedReason: msg,
+        date: cairo.dateStr,
+        groupSent: false,
+        sheikhSent: false,
+        parentAlertsSent: 0,
+        generalAlertsSent: 0,
+        failedCount: 1,
+        error: msg,
+      };
+    }
+
+    let weeklyReports: Awaited<ReturnType<typeof sendTelegramWeeklyReportsToParents>> | null = null;
+    try {
+      weeklyReports = await sendTelegramWeeklyReportsToParents({ force: false });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await logTechnical('error', 'telegram_cron_weekly', 'فشل تشغيل الإرسال التلقائي للتقارير الأسبوعية', msg).catch(
+        () => undefined
+      );
+      weeklyReports = {
+        executed: false,
+        skippedReason: msg,
+        weekKey: getCairoWeekKeyForDate(cairo.dateStr),
+        totalLinked: 0,
+        sentCount: 0,
+        failedCount: 1,
+        errors: [{ studentName: 'النظام', error: msg }],
+      };
+    }
+
     return {
       enabled: true,
       configured: true,

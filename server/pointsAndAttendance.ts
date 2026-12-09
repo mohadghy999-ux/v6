@@ -119,49 +119,45 @@ export async function markStudentAttendance(params: {
   alreadyDeducted: boolean;
   reversalApplied: boolean;
 }> {
+  const studentRow = await db.get<{ id: number }>(
+    `SELECT id FROM users WHERE id = ? AND role = 'student'`,
+    params.studentId
+  );
+  if (!studentRow) {
+    throw new Error('لم يتم العثور على الطالب المطلوب لتسجيل الحضور.');
+  }
+
   const result = await db.transaction(async (tx) => {
     const now = new Date().toISOString();
     const settings = await tx.get<{ absence_deduction_points: number }>(
       'SELECT absence_deduction_points FROM platform_settings WHERE id = 1'
     );
-    const deductionAmount = -Math.abs(settings?.absence_deduction_points || 20);
+    const configuredDeduction = Number(settings?.absence_deduction_points);
+    const absPoints = Number.isFinite(configuredDeduction) && configuredDeduction > 0 ? configuredDeduction : 20;
+    const deductionAmount = -Math.abs(roundToOneDecimal(absPoints));
+    const absenceLedgerAmountInt = -Math.max(1, Math.round(Math.abs(deductionAmount)));
 
-    const existingAttendance = await tx.get<{ id: number; status: string }>(
-      `SELECT id, status FROM attendance_records
-       WHERE student_id = ? AND attendance_date = ?`,
+    await tx.run(
+      `INSERT INTO attendance_records (
+        student_id, attendance_date, status, reason, recorded_by_role, recorded_by_label, is_auto, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(student_id, attendance_date) DO UPDATE SET
+        status = excluded.status,
+        reason = excluded.reason,
+        recorded_by_role = excluded.recorded_by_role,
+        recorded_by_label = excluded.recorded_by_label,
+        is_auto = excluded.is_auto,
+        updated_at = excluded.updated_at`,
       params.studentId,
-      params.attendanceDate
+      params.attendanceDate,
+      params.status,
+      params.reason ?? null,
+      params.recordedByRole,
+      params.recordedByLabel,
+      params.isAuto ? 1 : 0,
+      now,
+      now
     );
-
-    if (existingAttendance) {
-      await tx.run(
-        `UPDATE attendance_records
-         SET status = ?, reason = ?, recorded_by_role = ?, recorded_by_label = ?, is_auto = ?, updated_at = ?
-         WHERE id = ?`,
-        params.status,
-        params.reason ?? null,
-        params.recordedByRole,
-        params.recordedByLabel,
-        params.isAuto ? 1 : 0,
-        now,
-        existingAttendance.id
-      );
-    } else {
-      await tx.run(
-        `INSERT INTO attendance_records (
-          student_id, attendance_date, status, reason, recorded_by_role, recorded_by_label, is_auto, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        params.studentId,
-        params.attendanceDate,
-        params.status,
-        params.reason ?? null,
-        params.recordedByRole,
-        params.recordedByLabel,
-        params.isAuto ? 1 : 0,
-        now,
-        now
-      );
-    }
 
     let deductionApplied = false;
     let alreadyDeducted = false;
@@ -222,7 +218,7 @@ export async function markStudentAttendance(params: {
           params.attendanceDate,
           txId,
           uniqueKey,
-          deductionAmount,
+          absenceLedgerAmountInt,
           params.recordedByLabel,
           params.reason ?? null,
           now
