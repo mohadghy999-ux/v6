@@ -353,7 +353,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
             <div className="hidden sm:block">
               <div className="text-sm font-extrabold text-slate-800">
-                {bootstrap.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+                {bootstrap.academyName || 'منصة الشيخ عمارة السعدني رحمه الله'}
               </div>
               <div className="text-[11px] text-slate-500">لتحفيظ القرآن الكريم</div>
             </div>
@@ -421,7 +421,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
               {selectedRole === 'team'
                 ? 'أدخل رمز الدخول المعتمد لفريق التطوير والدعم الفني'
-                : bootstrap.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+                : bootstrap.academyName || 'منصة الشيخ عمارة السعدني رحمه الله'}
             </p>
           </div>
 
@@ -1171,7 +1171,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               className="text-xl sm:text-2xl font-extrabold text-slate-900"
               style={{ textWrap: 'balance' }}
             >
-              مميزات {bootstrap.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+              مميزات {bootstrap.academyName || 'منصة الشيخ عمارة السعدني رحمه الله'}
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 max-w-2xl">
               نظام متكامل يجمع بين متابعة الحفظ اليومي، تقارير أولياء الأمور عبر تليجرام، التحفيز بالنقاط، والمساعد الذكي.

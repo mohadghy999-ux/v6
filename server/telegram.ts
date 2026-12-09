@@ -29,7 +29,7 @@ import {
 } from './reports.ts';
 
 const TELEGRAM_API_ORIGIN = 'https://api.telegram.org';
-const PLATFORM_BRAND_NAME = 'إدارة مكتب الشيخ عماره السعدني رحمه الله';
+const PLATFORM_BRAND_NAME = 'منصة الشيخ عمارة السعدني رحمه الله';
 
 export function createStudentTelegramStartToken(studentId: number): string {
   const ts36 = Math.floor(Date.now() / 1000).toString(36);

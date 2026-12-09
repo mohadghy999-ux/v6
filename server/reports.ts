@@ -184,7 +184,7 @@ export async function buildDailyAbsenceReport(settingsOverride?: MessagingSettin
     Number(settings.daily_absence_minute ?? 30)
   );
   const lines: string[] = [
-    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
+    `🕌 *منصة الشيخ عمارة السعدني رحمه الله*`,
     `📋 *تقرير الغياب اليومي (الساعة ${scheduledTime12} بتوقيت القاهرة)*`,
     `📅 ${dayLabel} (${todayCairo})`,
     holiday ? `⚠️ ملاحظة: اليوم مسجل كعطلة رسمية (${holiday.title})` : '',
@@ -316,7 +316,7 @@ function formatWeeklyStudentReportMessage(params: {
   const latestLawhPending = weeklyWirds.find((w) => w.wird_type === 'lawh' && w.status === 'pending');
 
   const lines: string[] = [
-    `🕌 *إدارة مكتب الشيخ عماره السعدني رحمه الله*`,
+    `🕌 *منصة الشيخ عمارة السعدني رحمه الله*`,
     `📑 *التقرير التفصيلي لمتابعة الطالب*`,
     `🗓️ الفترة: من ${startDate} إلى ${endDate}`,
     ``,
@@ -370,7 +370,7 @@ function formatWeeklyStudentReportMessage(params: {
 
   lines.push(``);
   lines.push(`نسأل الله أن يبارك في الطالب ويجعله من أهل القرآن وخاصته 🌿`);
-  lines.push(`— إدارة مكتب الشيخ عماره السعدني رحمه الله`);
+  lines.push(`— منصة الشيخ عمارة السعدني رحمه الله`);
 
   return lines.join('\n');
 }

@@ -627,7 +627,7 @@ export function registerRoutes(app: Express): void {
 
       res.json({
         sheikhExists: Boolean(sheikh),
-        academyName: settings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله',
+        academyName: settings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله',
         studentRegistrationOpen: Boolean(settings?.student_registration_open),
         teacherRegistrationOpen: Boolean(settings?.teacher_registration_open),
         maintenanceMode: Boolean(settings?.maintenance_mode),
@@ -1157,7 +1157,7 @@ export function registerRoutes(app: Express): void {
 
       await createNotification({
         userId: studentId,
-        title: 'أهلاً بك في إدارة مكتب الشيخ عماره السعدني رحمه الله',
+        title: 'أهلاً بك في منصة الشيخ عمارة السعدني رحمه الله',
         body: `تم تفعيل حسابك فوراً. رقم الطالب: ${studentCode} · اسم المستخدم: ${username}`,
         type: 'success',
       });
@@ -2144,7 +2144,7 @@ export function registerRoutes(app: Express): void {
 
       res.json({
         student,
-        academyName: platformSettings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله',
+        academyName: platformSettings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله',
         telegram: {
           configured: Boolean(botToken && botUsername),
           enabled: Boolean(msgSettings.telegram_enabled),
@@ -5608,7 +5608,7 @@ export function registerRoutes(app: Express): void {
         text:
           typeof message === 'string' && message.trim()
             ? message.trim()
-            : 'رسالة تجريبية من بوت تليجرام لإدارة مكتب الشيخ عماره السعدني رحمه الله.',
+            : 'رسالة تجريبية من بوت تليجرام لمنصة الشيخ عمارة السعدني رحمه الله.',
       });
       if (!sendRes.ok) {
         res.status(400).json({ error: sendRes.error || 'فشل إرسال رسالة الاختبار على تليجرام.' });

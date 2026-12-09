@@ -1909,7 +1909,7 @@ function buildCuratedPlatformTourScript(
       ],
       buttonSteps: CANONICAL_BUTTON_STEPS.intro_auth,
       narration:
-        'أهلاً بكم في جولة نموذج الذكاء الاصطناعي داخل منصة دار القرآن الكريم. نبدأ من بوابة الدخول: في الأعلى أربعة أزرار للتبويب بين الطالب والمعلم والشيخ وفريق العمل. بعد كتابة بياناتك وتجربة أيقونة العين لإظهار كلمة المرور، تضغط زر دخول أو زر إنشاء حساب جديد، كما تجد بالأسفل أزرار الدخول السريع لثلاثة حسابات طلاب وزر تثبيت التطبيق وزر فيديو الشرح.',
+        'أهلاً بكم في جولة نموذج الذكاء الاصطناعي داخل منصة الشيخ عمارة السعدني رحمه الله. نبدأ من بوابة الدخول: في الأعلى أربعة أزرار للتبويب بين الطالب والمعلم والشيخ وفريق العمل. بعد كتابة بياناتك وتجربة أيقونة العين لإظهار كلمة المرور، تضغط زر دخول أو زر إنشاء حساب جديد، كما تجد بالأسفل أزرار الدخول السريع لثلاثة حسابات طلاب وزر تثبيت التطبيق وزر فيديو الشرح.',
       durationHintSec: 22,
     },
     {
@@ -2114,7 +2114,7 @@ export async function generatePlatformTourScript(params: {
     'SELECT academy_name FROM platform_settings WHERE id = 1'
   );
   const academyName =
-    settings?.academy_name || 'إدارة مكتب الشيخ عماره السعدني رحمه الله';
+    settings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله';
 
   const focusRole: TourFocusRole =
     params.focusRole && ['all', 'sheikh_teacher', 'student', 'team'].includes(params.focusRole)

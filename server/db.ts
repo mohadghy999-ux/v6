@@ -1379,7 +1379,7 @@ export async function initDatabase(): Promise<void> {
           ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules,
           maintenance_mode, updated_at
         ) VALUES (
-          1, 'إدارة مكتب الشيخ عماره السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
+          1, 'منصة الشيخ عمارة السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
           'أنت مساعد ذكي متخصص في تعليم القرآن الكريم وأحكام التجويد وتنظيم خطط الحفظ والمراجعة بأسلوب تربوي لطيف وباللغة العربية الفصحى.',
           0, ?
         )
@@ -1388,8 +1388,8 @@ export async function initDatabase(): Promise<void> {
       );
       await pgClient.run(
         `UPDATE platform_settings
-         SET academy_name = 'إدارة مكتب الشيخ عماره السعدني رحمه الله', updated_at = ?
-         WHERE id = 1 AND academy_name = 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم'`,
+         SET academy_name = 'منصة الشيخ عمارة السعدني رحمه الله', updated_at = ?
+         WHERE id = 1 AND academy_name IN ('منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم', 'إدارة مكتب الشيخ عماره السعدني رحمه الله')`,
         now
       );
       await pgClient.run(
@@ -1612,16 +1612,19 @@ export async function initDatabase(): Promise<void> {
         ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules,
         maintenance_mode, updated_at
       ) VALUES (
-        1, 'إدارة مكتب الشيخ عماره السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
+        1, 'منصة الشيخ عمارة السعدني رحمه الله', 15, 5, 20, 0, 8, 1, 1, 1, 0, 0,
         'أنت مساعد ذكي متخصص في تعليم القرآن الكريم وأحكام التجويد وتنظيم خطط الحفظ والمراجعة بأسلوب تربوي لطيف وباللغة العربية الفصحى.',
         0, ?
       )`,
       now
     );
   } else {
-    if (existingSettings.academy_name === 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم') {
+    if (
+      existingSettings.academy_name === 'منصة مكتب الشيخ محمد عمارة السعدني لتحفيظ القرآن الكريم' ||
+      existingSettings.academy_name === 'إدارة مكتب الشيخ عماره السعدني رحمه الله'
+    ) {
       await db.run(
-        `UPDATE platform_settings SET academy_name = 'إدارة مكتب الشيخ عماره السعدني رحمه الله', updated_at = ? WHERE id = 1`,
+        `UPDATE platform_settings SET academy_name = 'منصة الشيخ عمارة السعدني رحمه الله', updated_at = ? WHERE id = 1`,
         now
       );
     }

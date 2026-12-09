@@ -16,8 +16,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'منصة دار القرآن الكريم',
-          short_name: 'دار القرآن',
+          name: 'منصة الشيخ عمارة السعدني رحمه الله',
+          short_name: 'الشيخ عمارة السعدني',
           description: 'منصة إدارة حلقات تحفيظ القرآن الكريم والحضور والنقاط والدعم الداخلي',
           theme_color: '#065F46',
           background_color: '#F7F8F6',

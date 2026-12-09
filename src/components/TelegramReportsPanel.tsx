@@ -106,7 +106,7 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
   // Direct Test Message State
   const [testChatId, setTestChatId] = useState('');
   const [testText, setTestText] = useState(
-    'رسالة تجريبية من إدارة مكتب الشيخ عماره السعدني رحمه الله.'
+    'رسالة تجريبية من منصة الشيخ عمارة السعدني رحمه الله.'
   );
 
   const statusDataRef = useRef<TelegramStatusPayload | null>(initialStatus);

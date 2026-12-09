@@ -359,7 +359,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </button>
             <div>
               <div className="text-xs sm:text-sm font-extrabold text-slate-900 leading-snug">
-                {data?.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+                {data?.academyName || 'منصة الشيخ عمارة السعدني رحمه الله'}
               </div>
               {data?.student && (
                 <div className="text-[11px] text-slate-500">{data.student.full_name}</div>
@@ -428,7 +428,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </div>
               <div className="min-w-0">
                 <div className="text-xs font-extrabold text-slate-900 leading-snug">
-                  {data?.academyName || 'إدارة مكتب الشيخ عماره السعدني رحمه الله'}
+                  {data?.academyName || 'منصة الشيخ عمارة السعدني رحمه الله'}
                 </div>
                 <div className="text-[11px] text-slate-400 truncate mt-0.5">
                   {data?.student ? data.student.student_code : 'حساب الطالب'}
