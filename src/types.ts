@@ -31,6 +31,9 @@ export interface StudentWird {
   status: 'pending' | 'graded';
   grade?: string | null;
   numeric_score?: number | null;
+  unit_points?: number | null;
+  points_awarded?: number | null;
+  session_wird_count?: number | null;
   is_repeat_carryover: number;
   parent_wird_id?: number | null;
   next_assigned: number;

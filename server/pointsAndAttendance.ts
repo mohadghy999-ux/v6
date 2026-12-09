@@ -1,6 +1,7 @@
 import { db, logAudit, logTechnical } from './db.ts';
 import { getCairoHourMinute } from './security.ts';
 import { broadcastNotificationToUser } from './realtime.ts';
+import { roundToOneDecimal } from './wirdScoring.ts';
 
 export interface PointsSummary {
   balance: number;
@@ -58,14 +59,17 @@ export async function getStudentPointsSummary(studentId: number): Promise<Points
   );
 
   return {
-    balance: Number(agg.balance || 0),
-    memorizationPoints: Number(agg.memorizationPoints || 0),
-    repetitionDeductions: Number(agg.repetitionDeductions || 0),
-    absenceDeductions: Number(agg.absenceDeductions || 0),
-    rewards: Number(agg.rewards || 0),
-    adminAdjustments: Number(agg.adminAdjustments || 0),
-    reversals: Number(agg.reversals || 0),
-    transactions,
+    balance: roundToOneDecimal(Number(agg.balance || 0)),
+    memorizationPoints: roundToOneDecimal(Number(agg.memorizationPoints || 0)),
+    repetitionDeductions: roundToOneDecimal(Number(agg.repetitionDeductions || 0)),
+    absenceDeductions: roundToOneDecimal(Number(agg.absenceDeductions || 0)),
+    rewards: roundToOneDecimal(Number(agg.rewards || 0)),
+    adminAdjustments: roundToOneDecimal(Number(agg.adminAdjustments || 0)),
+    reversals: roundToOneDecimal(Number(agg.reversals || 0)),
+    transactions: transactions.map((t) => ({
+      ...t,
+      amount: roundToOneDecimal(Number(t.amount || 0)),
+    })),
   };
 }
 

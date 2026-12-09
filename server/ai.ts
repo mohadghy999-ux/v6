@@ -3,6 +3,7 @@ import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaratio
 import { db, logAudit, logTechnical } from './db.ts';
 import { createNotification, markStudentAttendance } from './pointsAndAttendance.ts';
 import { getAcademyDateString, hashSecret, normalizePhone } from './security.ts';
+import { evaluateWirdSession, formatPointsSigned, partitionStudentWirds } from './wirdScoring.ts';
 
 function getApiKey(): string | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -780,13 +781,6 @@ async function executeSheikhTool(
         const student = await resolveStudent(String(args.studentIdentifier || ''));
         if (!student) throw new Error('لم يتم العثور على الطالب المطلوب.');
         const rawGrade = String(args.grade || '').trim();
-        const normalized =
-          rawGrade === 'repeat' || rawGrade === 'إعادة'
-            ? 'إعادة'
-            : ['10', '9', '8', '7'].includes(rawGrade)
-            ? rawGrade
-            : null;
-        if (!normalized) throw new Error('الدرجة يجب أن تكون 10 أو 9 أو 8 أو 7 أو إعادة.');
 
         let wird: {
           id: number;
@@ -816,23 +810,40 @@ async function executeSheikhTool(
           throw new Error('لا يوجد ورد معلق بانتظار التقييم لهذا الطالب.');
         }
 
-        const isRepeat = normalized === 'إعادة';
-        const numericScore = isRepeat ? 0 : Number(normalized);
+        const allStudentWirds = await db.all<{
+          id: number;
+          status: string;
+          target_date: string;
+          parent_wird_id: number | null;
+          graded_at: string | null;
+          session_wird_count: number | null;
+        }>(
+          'SELECT id, status, target_date, parent_wird_id, graded_at, session_wird_count FROM student_wirds WHERE student_id = ?',
+          student.id
+        );
+
+        const partitioned = partitionStudentWirds(allStudentWirds, todayAcademy, new Set([wird.id]));
+        const evaluated = evaluateWirdSession([{ wirdId: wird.id, grade: rawGrade }], Math.max(1, partitioned.sessionTotalWirds));
+        const ev = evaluated.items[0];
+        const isRepeat = ev.isRepeat;
+        const normalized = ev.grade;
+        const numericScore = ev.numericScore;
+        const earnedPoints = ev.points;
         const nextTargetDate = addDaysToDateStr(wird.target_date >= todayAcademy ? wird.target_date : todayAcademy, 1);
         const typeLabel = wird.wird_type === 'madi' ? 'الماضي' : 'اللوح';
-        const settings = await db.get<{ daily_memorization_points: number }>(
-          'SELECT daily_memorization_points FROM platform_settings WHERE id = 1'
-        );
-        const earnedPoints = isRepeat ? 0 : Number(settings?.daily_memorization_points || 15);
 
         await db.transaction(async (tx) => {
           await tx.run(
             `UPDATE student_wirds
-             SET status = 'graded', grade = ?, numeric_score = ?, next_assigned = ?,
+             SET status = 'graded', grade = ?, numeric_score = ?, unit_points = ?, points_awarded = ?,
+                 session_wird_count = ?, next_assigned = ?,
                  graded_by_role = ?, graded_by_id = ?, graded_by_label = ?, graded_at = ?
              WHERE id = ?`,
             normalized,
             numericScore,
+            ev.unitPoints,
+            earnedPoints,
+            evaluated.totalWirdsInSession,
             isRepeat ? 1 : 0,
             actor.role,
             actor.userId ?? null,
@@ -840,6 +851,16 @@ async function executeSheikhTool(
             now,
             wird!.id
           );
+
+          for (const rem of partitioned.currentSessionPending) {
+            if (rem.id !== wird!.id) {
+              await tx.run(
+                "UPDATE student_wirds SET session_wird_count = ? WHERE id = ? AND status = 'pending'",
+                evaluated.totalWirdsInSession,
+                rem.id
+              );
+            }
+          }
 
           if (isRepeat) {
             await tx.run(
@@ -877,17 +898,21 @@ async function executeSheikhTool(
               `${actor.label} (بالمساعد الذكي)`,
               now
             );
+          }
 
+          if (earnedPoints !== 0) {
+            const category = earnedPoints > 0 ? 'memorization' : 'repetition_deduction';
             await tx.run(
               `INSERT INTO points_transactions (
                 student_id, category, amount, attendance_date, reference_id, reason,
                 created_by_role, created_by_id, created_by_label, created_at
-              ) VALUES (?, 'memorization', ?, ?, ?, ?, ?, ?, ?, ?)`,
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               student.id,
+              category,
               earnedPoints,
               todayAcademy,
               `wird:${wird!.id}`,
-              `تسميع ${typeLabel} (${wird!.content_title}) — الدرجة ${numericScore}/10`,
+              `تسميع ${typeLabel} (${wird!.content_title}) — ${isRepeat ? 'إعادة' : `الدرجة ${numericScore}/10`} (${evaluated.totalWirdsInSession} أوراد · قيمة الورد ${ev.unitPoints})`,
               actor.role,
               actor.userId ?? null,
               `${actor.label} (بالمساعد الذكي)`,
@@ -896,12 +921,13 @@ async function executeSheikhTool(
           }
         });
 
+        const signedPts = formatPointsSigned(earnedPoints);
         await createNotification({
           userId: student.id,
           title: isRepeat ? `إعادة تسميع ${typeLabel}` : `تقييم ${typeLabel}: ${numericScore}/10`,
           body: isRepeat
-            ? `تم رصد (إعادة) في ${typeLabel} "${wird.content_title}" وترحيله لليوم التالي.`
-            : `أحسنت! حصلت على ${numericScore}/10 في ${typeLabel} "${wird.content_title}" (+${earnedPoints} نقطة).`,
+            ? `تم رصد (إعادة) في ${typeLabel} "${wird.content_title}" (${signedPts} نقطة) وترحيله لليوم التالي.`
+            : `تقييم ${typeLabel} "${wird.content_title}": ${numericScore}/10 (${signedPts} نقطة من أصل ${ev.unitPoints}).`,
           type: isRepeat ? 'warning' : 'success',
         });
 
@@ -912,12 +938,12 @@ async function executeSheikhTool(
           action: 'ai_graded_wird',
           targetType: 'student_wird',
           targetId: wird.id,
-          details: `${student.full_name} — ${typeLabel}: ${normalized}`,
+          details: `${student.full_name} — ${typeLabel}: ${normalized} (${signedPts} نقطة)`,
         });
 
         return {
-          result: { ok: true, studentName: student.full_name, wirdTitle: wird.content_title, grade: normalized },
-          actionLog: { tool: toolName, label: 'رصد درجة التسميع', ok: true, summary: `${student.full_name} (${typeLabel}): ${normalized}` },
+          result: { ok: true, studentName: student.full_name, wirdTitle: wird.content_title, grade: normalized, pointsAwarded: earnedPoints },
+          actionLog: { tool: toolName, label: 'رصد درجة التسميع', ok: true, summary: `${student.full_name} (${typeLabel}): ${normalized} (${signedPts})` },
         };
       }
 

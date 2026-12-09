@@ -1,5 +1,6 @@
 import { db, isServerlessRuntime } from './db.ts';
 import { getCairoDateString, getCairoHourMinute, normalizeArabicDigits } from './security.ts';
+import { roundToOneDecimal } from './wirdScoring.ts';
 
 export function formatCairoTime12Ar(hour24: number, minute = 0): string {
   const h24 = ((Math.trunc(Number(hour24)) % 24) + 24) % 24;
@@ -453,9 +454,9 @@ export async function buildWeeklyStudentReport(studentId: number): Promise<{
     student,
     startDate,
     endDate,
-    balance: Number(balanceRow?.balance || 0),
-    weeklyGained: Number(weeklyPtsRow?.gained || 0),
-    weeklyDeducted: Number(weeklyPtsRow?.deducted || 0),
+    balance: roundToOneDecimal(Number(balanceRow?.balance || 0)),
+    weeklyGained: roundToOneDecimal(Number(weeklyPtsRow?.gained || 0)),
+    weeklyDeducted: roundToOneDecimal(Number(weeklyPtsRow?.deducted || 0)),
     attRows,
     memRows,
     weeklyWirds,
@@ -606,9 +607,9 @@ export async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): P
       student: st,
       startDate,
       endDate,
-      balance: balanceMap.get(st.id) || 0,
-      weeklyGained: pts.gained,
-      weeklyDeducted: pts.deducted,
+      balance: roundToOneDecimal(balanceMap.get(st.id) || 0),
+      weeklyGained: roundToOneDecimal(pts.gained),
+      weeklyDeducted: roundToOneDecimal(pts.deducted),
       attRows: attByStudent.get(st.id) || [],
       memRows: memByStudent.get(st.id) || [],
       weeklyWirds: wirdsByStudent.get(st.id) || [],

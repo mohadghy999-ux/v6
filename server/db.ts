@@ -547,6 +547,9 @@ const SQLITE_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'graded')),
     grade TEXT,
     numeric_score INTEGER,
+    unit_points REAL,
+    points_awarded REAL,
+    session_wird_count INTEGER,
     is_repeat_carryover INTEGER NOT NULL DEFAULT 0,
     parent_wird_id INTEGER,
     next_assigned INTEGER NOT NULL DEFAULT 0,
@@ -599,7 +602,7 @@ const SQLITE_SCHEMA_SQL = `
       'admin_adjustment',
       'reversal'
     )),
-    amount INTEGER NOT NULL,
+    amount REAL NOT NULL,
     attendance_date TEXT,
     reference_id TEXT UNIQUE,
     reason TEXT NOT NULL,
@@ -979,6 +982,9 @@ const POSTGRES_SCHEMA_SQL = `
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'graded')),
     grade TEXT,
     numeric_score INTEGER,
+    unit_points DOUBLE PRECISION,
+    points_awarded DOUBLE PRECISION,
+    session_wird_count INTEGER,
     is_repeat_carryover INTEGER NOT NULL DEFAULT 0,
     parent_wird_id INTEGER,
     next_assigned INTEGER NOT NULL DEFAULT 0,
@@ -1031,7 +1037,7 @@ const POSTGRES_SCHEMA_SQL = `
       'admin_adjustment',
       'reversal'
     )),
-    amount INTEGER NOT NULL,
+    amount DOUBLE PRECISION NOT NULL,
     attendance_date TEXT,
     reference_id TEXT UNIQUE,
     reason TEXT NOT NULL,
@@ -1288,6 +1294,21 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_group_invite_link TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_daily_absence_date TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_weekly_report_week_key TEXT;`);
+      await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS unit_points DOUBLE PRECISION;`);
+      await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS points_awarded DOUBLE PRECISION;`);
+      await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS session_wird_count INTEGER;`);
+      await client.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'points_transactions' AND column_name = 'amount' AND data_type = 'integer'
+          ) THEN
+            ALTER TABLE points_transactions ALTER COLUMN amount TYPE DOUBLE PRECISION USING amount::DOUBLE PRECISION;
+          END IF;
+        END
+        $$;
+      `);
       await client.query(`DROP TRIGGER IF EXISTS enforce_max_three_student_accounts ON student_device_accounts;`);
       await client.query(`DROP FUNCTION IF EXISTS check_max_three_student_accounts();`);
 
@@ -1519,6 +1540,16 @@ export async function initDatabase(): Promise<void> {
       COMMIT;
       PRAGMA foreign_keys = ON;
     `);
+  }
+  const wirdCols = await db.all<{ name: string }>(`PRAGMA table_info(student_wirds)`);
+  if (!wirdCols.some((c) => c.name === 'unit_points')) {
+    await db.exec(`ALTER TABLE student_wirds ADD COLUMN unit_points REAL;`);
+  }
+  if (!wirdCols.some((c) => c.name === 'points_awarded')) {
+    await db.exec(`ALTER TABLE student_wirds ADD COLUMN points_awarded REAL;`);
+  }
+  if (!wirdCols.some((c) => c.name === 'session_wird_count')) {
+    await db.exec(`ALTER TABLE student_wirds ADD COLUMN session_wird_count INTEGER;`);
   }
 
   if (!process.env.SESSION_SECRET?.trim()) {

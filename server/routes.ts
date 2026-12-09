@@ -29,6 +29,12 @@ import {
   markStudentAttendance,
   runAutoAbsenceJob,
 } from './pointsAndAttendance.ts';
+import {
+  evaluateWirdSession,
+  formatPointsSigned,
+  partitionStudentWirds,
+  roundToOneDecimal,
+} from './wirdScoring.ts';
 import { broadcastCommunityEvent, broadcastSupportEvent } from './realtime.ts';
 import {
   TourAudioError,
@@ -2294,10 +2300,10 @@ export function registerRoutes(app: Express): void {
           is_khatem: Number(row.is_khatem) ? 1 : 0,
           status: row.status || 'active',
           avatar_url: row.avatar_url || null,
-          points_balance: Number(row.points_balance) || 0,
-          memorization_points: Number(row.memorization_points) || 0,
-          rewards_points: Number(row.rewards_points) || 0,
-          deduction_points: Number(row.deduction_points) || 0,
+          points_balance: roundToOneDecimal(Number(row.points_balance) || 0),
+          memorization_points: roundToOneDecimal(Number(row.memorization_points) || 0),
+          rewards_points: roundToOneDecimal(Number(row.rewards_points) || 0),
+          deduction_points: roundToOneDecimal(Number(row.deduction_points) || 0),
           present_days: Number(row.present_days) || 0,
         }))
         .sort((a, b) => {
@@ -2336,7 +2342,7 @@ export function registerRoutes(app: Express): void {
           totalStudents: entries.length,
           activeStudents: entries.filter((e) => e.status === 'active').length,
           highestPoints: entries.length > 0 ? entries[0].points_balance : 0,
-          averagePoints: entries.length > 0 ? Math.round(totalPointsSum / entries.length) : 0,
+          averagePoints: entries.length > 0 ? roundToOneDecimal(totalPointsSum / entries.length) : 0,
           currentStudentRank: currentStudentEntry ? currentStudentEntry.rank : null,
           currentStudentPoints: currentStudentEntry ? currentStudentEntry.points_balance : null,
         },
@@ -2817,9 +2823,12 @@ export function registerRoutes(app: Express): void {
       ]);
 
       const todayAbsences = Number(absRow?.c || 0);
-      const todayAbsenceDeductions = Number(absDedRow?.s || 0);
-      const todayPointsAwarded = Number(ptsAwardRow?.s || 0);
-      const todayPointsDeducted = Number(ptsDedRow?.s || 0);
+      const todayAbsenceDeductions = roundToOneDecimal(Number(absDedRow?.s || 0));
+      const todayPointsAwarded = roundToOneDecimal(Number(ptsAwardRow?.s || 0));
+      const todayPointsDeducted = roundToOneDecimal(Number(ptsDedRow?.s || 0));
+      for (const st of students) {
+        st.points_balance = roundToOneDecimal(Number(st.points_balance || 0));
+      }
 
       const [openSupportRow, unreadSupportRow, settings, holidays, rewards] = await Promise.all([
         db.get<{ c: number }>(`SELECT COUNT(*) as c FROM student_support_conversations WHERE status = 'open'`),
@@ -3476,8 +3485,8 @@ export function registerRoutes(app: Express): void {
     ah(async (req: AuthenticatedRequest, res) => {
       const { studentId, amount, category, reason } = req.body || {};
       const sid = Number(studentId);
-      const pts = Number(amount);
-      if (!sid || !Number.isInteger(pts) || pts === 0 || typeof reason !== 'string' || !reason.trim()) {
+      const pts = roundToOneDecimal(Number(amount));
+      if (!sid || !Number.isFinite(pts) || pts === 0 || typeof reason !== 'string' || !reason.trim()) {
         res.status(400).json({ error: 'يرجى تحديد الطالب وقيمة النقاط الصحيحة وسبب التعديل.' });
         return;
       }
@@ -4656,23 +4665,283 @@ export function registerRoutes(app: Express): void {
   );
 
   app.post(
+    '/api/admin/wirds/grade-session',
+    authenticate,
+    requireRoles('team', 'sheikh', 'teacher'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const { studentId, items } = req.body || {};
+      const sid = Number(studentId);
+      if (!sid || !Array.isArray(items) || items.length === 0) {
+        res.status(400).json({ error: 'يرجى تحديد الطالب ورصد درجة ورد واحد على الأقل.' });
+        return;
+      }
+
+      const student = await db.get<{ id: number; full_name: string; group_id: number | null }>(
+        "SELECT id, full_name, group_id FROM users WHERE id = ? AND role = 'student'",
+        sid
+      );
+      if (!student) {
+        res.status(404).json({ error: 'الطالب غير موجود.' });
+        return;
+      }
+
+      const cleanInputs: Array<{ wirdId: number; grade: unknown }> = [];
+      const seenIds = new Set<number>();
+      for (const raw of items) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Record<string, unknown>;
+        const wid = Number(r.wirdId);
+        if (!wid || seenIds.has(wid)) continue;
+        seenIds.add(wid);
+        cleanInputs.push({ wirdId: wid, grade: r.grade });
+      }
+
+      if (cleanInputs.length === 0) {
+        res.status(400).json({ error: 'يرجى اختيار درجات الأوراد قبل حفظ التسميع.' });
+        return;
+      }
+
+      const allStudentWirds = await db.all<{
+        id: number;
+        student_id: number;
+        wird_type: 'madi' | 'lawh';
+        content_title: string;
+        notes: string | null;
+        target_date: string;
+        status: string;
+        parent_wird_id: number | null;
+        graded_at: string | null;
+        session_wird_count: number | null;
+      }>('SELECT * FROM student_wirds WHERE student_id = ?', sid);
+
+      const wirdById = new Map(allStudentWirds.map((w) => [w.id, w]));
+      for (const inp of cleanInputs) {
+        const w = wirdById.get(inp.wirdId);
+        if (!w) {
+          res.status(404).json({ error: `الورد رقم ${inp.wirdId} غير موجود لهذا الطالب.` });
+          return;
+        }
+        if (w.status === 'graded') {
+          res.status(409).json({ error: `تم رصد درجة «${w.content_title}» بالفعل.` });
+          return;
+        }
+      }
+
+      const todayCairo = getAcademyDateString();
+      const partitioned = partitionStudentWirds(allStudentWirds, todayCairo, seenIds);
+      const sessionTotalWirds = Math.max(partitioned.sessionTotalWirds, cleanInputs.length);
+
+      let evaluated;
+      try {
+        evaluated = evaluateWirdSession(cleanInputs, sessionTotalWirds);
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'الدرجة غير صالحة.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+
+      const txResult = await db.transaction(async (tx) => {
+        const gradedDetails: Array<{
+          wirdId: number;
+          wirdType: 'madi' | 'lawh';
+          contentTitle: string;
+          grade: string;
+          numericScore: number;
+          isRepeat: boolean;
+          unitPoints: number;
+          points: number;
+          autoRepeatedId: number | null;
+          nextTargetDate: string;
+        }> = [];
+
+        for (const ev of evaluated.items) {
+          const wird = wirdById.get(ev.wirdId)!;
+          const typeLabel = wird.wird_type === 'madi' ? 'الماضي' : 'اللوح';
+          const nextTargetDate = addOneDayToDateStr(
+            wird.target_date >= todayCairo ? wird.target_date : todayCairo
+          );
+
+          await tx.run(
+            `UPDATE student_wirds
+             SET status = 'graded', grade = ?, numeric_score = ?, unit_points = ?, points_awarded = ?,
+                 session_wird_count = ?, next_assigned = ?,
+                 graded_by_role = ?, graded_by_id = ?, graded_by_label = ?, graded_at = ?
+             WHERE id = ?`,
+            ev.grade,
+            ev.numericScore,
+            ev.unitPoints,
+            ev.points,
+            evaluated.totalWirdsInSession,
+            ev.isRepeat ? 1 : 0,
+            req.auth!.role,
+            req.auth!.userId || req.auth!.teamSessionId || null,
+            req.auth!.label,
+            now,
+            ev.wirdId
+          );
+
+          let autoRepeatedId: number | null = null;
+          if (ev.isRepeat) {
+            const repInfo = await tx.run(
+              `INSERT INTO student_wirds (
+                student_id, wird_type, content_title, notes, target_date, status,
+                is_repeat_carryover, parent_wird_id, next_assigned,
+                assigned_by_role, assigned_by_id, assigned_by_label, created_at
+              ) VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, 0, ?, ?, ?, ?)`,
+              sid,
+              wird.wird_type,
+              wird.content_title,
+              wird.notes,
+              nextTargetDate,
+              wird.id,
+              req.auth!.role,
+              req.auth!.userId || req.auth!.teamSessionId || null,
+              req.auth!.label,
+              now
+            );
+            autoRepeatedId = Number(repInfo.lastInsertRowid);
+          } else {
+            await tx.run(
+              `INSERT INTO memorization_records (
+                student_id, group_id, surah_name, ayah_from, ayah_to, pages_count, grade, score,
+                repetition_count, notes, recorded_date, recorded_by_role, recorded_by_id, recorded_by_label, created_at
+              ) VALUES (?, ?, ?, 1, 1, 1, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+              sid,
+              student.group_id,
+              `${typeLabel}: ${wird.content_title}`,
+              `${ev.numericScore}/10`,
+              ev.numericScore * 10,
+              wird.notes || '',
+              todayCairo,
+              req.auth!.role,
+              req.auth!.userId || req.auth!.teamSessionId || null,
+              req.auth!.label,
+              now
+            );
+          }
+
+          gradedDetails.push({
+            wirdId: ev.wirdId,
+            wirdType: wird.wird_type,
+            contentTitle: wird.content_title,
+            grade: ev.grade,
+            numericScore: ev.numericScore,
+            isRepeat: ev.isRepeat,
+            unitPoints: ev.unitPoints,
+            points: ev.points,
+            autoRepeatedId,
+            nextTargetDate,
+          });
+        }
+
+        // Lock session_wird_count on any remaining ungraded wirds in this same session
+        for (const rem of partitioned.currentSessionPending) {
+          if (!seenIds.has(rem.id)) {
+            await tx.run(
+              'UPDATE student_wirds SET session_wird_count = ? WHERE id = ? AND status = \'pending\'',
+              evaluated.totalWirdsInSession,
+              rem.id
+            );
+          }
+        }
+
+        if (evaluated.totalPoints !== 0) {
+          const itemSummaries = gradedDetails
+            .map((d) => {
+              const tAr = d.wirdType === 'madi' ? 'ماضي' : 'لوح';
+              const gAr = d.isRepeat ? 'إعادة' : `${d.numericScore}/10`;
+              return `${tAr} [${d.contentTitle}]: ${gAr} (${formatPointsSigned(d.points)})`;
+            })
+            .join(' · ');
+
+          const category = evaluated.totalPoints > 0 ? 'memorization' : 'repetition_deduction';
+          const reason = `جلسة تسميع (${gradedDetails.length}/${evaluated.totalWirdsInSession} أوراد · قيمة الورد ${evaluated.unitPoints} نقطة): ${itemSummaries}`;
+
+          await tx.run(
+            `INSERT INTO points_transactions (
+              student_id, category, amount, attendance_date, reference_id, reason,
+              created_by_role, created_by_id, created_by_label, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            sid,
+            category,
+            evaluated.totalPoints,
+            todayCairo,
+            `wird_session:${sid}:${Date.now()}:${gradedDetails.map((d) => d.wirdId).join('_')}`,
+            reason,
+            req.auth!.role,
+            req.auth!.userId || req.auth!.teamSessionId || null,
+            req.auth!.label,
+            now
+          );
+        }
+
+        return gradedDetails;
+      });
+
+      const signedTotal = formatPointsSigned(evaluated.totalPoints);
+      const summaryBody = txResult
+        .map((d) => {
+          const tAr = d.wirdType === 'madi' ? 'الماضي' : 'اللوح';
+          const gAr = d.isRepeat ? `إعادة (مُرحّل إلى ${d.nextTargetDate})` : `${d.numericScore}/10`;
+          return `${tAr} "${d.contentTitle}": ${gAr} (${formatPointsSigned(d.points)} نقطة)`;
+        })
+        .join(' | ');
+
+      await createNotification({
+        userId: sid,
+        title:
+          evaluated.totalPoints > 0
+            ? `نتيجة جلسة التسميع (+${evaluated.totalPoints} نقطة)`
+            : evaluated.totalPoints < 0
+            ? `نتيجة جلسة التسميع (${evaluated.totalPoints} نقطة)`
+            : 'نتيجة جلسة التسميع (0 نقطة)',
+        body: `قيمة الورد الواحد: ${evaluated.unitPoints} نقطة (${evaluated.totalWirdsInSession} أوراد). ${summaryBody}. المجموع النهائي: ${signedTotal} نقطة.`,
+        type: evaluated.totalPoints < 0 ? 'warning' : 'success',
+      });
+
+      await logAudit({
+        actorType: req.auth!.role,
+        actorId: req.auth!.userId || req.auth!.teamSessionId,
+        actorLabel: req.auth!.label,
+        action: 'wird_session_graded',
+        targetType: 'student',
+        targetId: sid,
+        details: `${student.full_name} — ${txResult.length}/${evaluated.totalWirdsInSession} أوراد | قيمة الورد ${evaluated.unitPoints} | المجموع ${signedTotal}`,
+      });
+
+      broadcastCommunityEvent('platform:data_changed', { reason: 'wird_graded', studentId: sid });
+
+      const hasAnyPassed = txResult.some((d) => !d.isRepeat);
+      const hasAnyRepeat = txResult.some((d) => d.isRepeat);
+
+      res.json({
+        ok: true,
+        sessionWirdCount: evaluated.totalWirdsInSession,
+        unitPoints: evaluated.unitPoints,
+        totalPoints: evaluated.totalPoints,
+        items: txResult,
+        hasAnyPassed,
+        hasAnyRepeat,
+        promptMessage:
+          evaluated.totalPoints > 0
+            ? `تم حفظ التسميع وإضافة +${evaluated.totalPoints} نقطة إلى رصيد الطالب.`
+            : evaluated.totalPoints < 0
+            ? `تم حفظ التسميع وخصم ${Math.abs(evaluated.totalPoints)} نقطة من رصيد الطالب وترحيل أوراد الإعادة لليوم التالي.`
+            : 'تم حفظ التسميع (المجموع النهائي 0 نقطة).',
+      });
+    })
+  );
+
+  app.post(
     '/api/admin/wirds/:id/grade',
     authenticate,
     requireRoles('team', 'sheikh', 'teacher'),
     ah(async (req: AuthenticatedRequest, res) => {
       const wirdId = Number(req.params.id);
       const rawGrade = req.body?.grade;
-      const normalized =
-        rawGrade === 'repeat' || rawGrade === 'إعادة'
-          ? 'إعادة'
-          : ['10', '9', '8', '7'].includes(String(rawGrade))
-          ? String(rawGrade)
-          : null;
-
-      if (!normalized) {
-        res.status(400).json({ error: 'الدرجة غير صالحة. اختر: 10 أو 9 أو 8 أو 7 أو إعادة.' });
-        return;
-      }
 
       const wird = await db.get<{
         id: number;
@@ -4682,6 +4951,9 @@ export function registerRoutes(app: Express): void {
         notes: string | null;
         target_date: string;
         status: string;
+        parent_wird_id: number | null;
+        graded_at: string | null;
+        session_wird_count: number | null;
       }>('SELECT * FROM student_wirds WHERE id = ?', wirdId);
 
       if (!wird) {
@@ -4702,28 +4974,54 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const isRepeat = normalized === 'إعادة';
-      const numericScore = isRepeat ? 0 : Number(normalized);
-      const now = new Date().toISOString();
+      const allStudentWirds = await db.all<{
+        id: number;
+        status: string;
+        target_date: string;
+        parent_wird_id: number | null;
+        graded_at: string | null;
+        session_wird_count: number | null;
+      }>(
+        'SELECT id, status, target_date, parent_wird_id, graded_at, session_wird_count FROM student_wirds WHERE student_id = ?',
+        wird.student_id
+      );
+
       const todayCairo = getAcademyDateString();
+      const partitioned = partitionStudentWirds(allStudentWirds, todayCairo, new Set([wirdId]));
+
+      let evaluated;
+      try {
+        evaluated = evaluateWirdSession([{ wirdId, grade: rawGrade }], Math.max(1, partitioned.sessionTotalWirds));
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'الدرجة غير صالحة. اختر: 10 أو 9 أو 8 أو 7 أو إعادة.',
+        });
+        return;
+      }
+
+      const ev = evaluated.items[0];
+      const isRepeat = ev.isRepeat;
+      const numericScore = ev.numericScore;
+      const normalized = ev.grade;
+      const earnedPoints = ev.points;
+      const now = new Date().toISOString();
       const nextTargetDate = addOneDayToDateStr(
         wird.target_date >= todayCairo ? wird.target_date : todayCairo
       );
       const typeLabel = wird.wird_type === 'madi' ? 'الماضي' : 'اللوح';
 
-      const settings = await db.get<{ daily_memorization_points: number }>(
-        'SELECT daily_memorization_points FROM platform_settings WHERE id = 1'
-      );
-      const earnedPoints = isRepeat ? 0 : Number(settings?.daily_memorization_points || 15);
-
       const result = await db.transaction(async (tx) => {
         await tx.run(
           `UPDATE student_wirds
-           SET status = 'graded', grade = ?, numeric_score = ?, next_assigned = ?,
+           SET status = 'graded', grade = ?, numeric_score = ?, unit_points = ?, points_awarded = ?,
+               session_wird_count = ?, next_assigned = ?,
                graded_by_role = ?, graded_by_id = ?, graded_by_label = ?, graded_at = ?
            WHERE id = ?`,
           normalized,
           numericScore,
+          ev.unitPoints,
+          earnedPoints,
+          evaluated.totalWirdsInSession,
           isRepeat ? 1 : 0,
           req.auth!.role,
           req.auth!.userId || req.auth!.teamSessionId || null,
@@ -4731,6 +5029,16 @@ export function registerRoutes(app: Express): void {
           now,
           wirdId
         );
+
+        for (const rem of partitioned.currentSessionPending) {
+          if (rem.id !== wirdId) {
+            await tx.run(
+              "UPDATE student_wirds SET session_wird_count = ? WHERE id = ? AND status = 'pending'",
+              evaluated.totalWirdsInSession,
+              rem.id
+            );
+          }
+        }
 
         let autoRepeatedId: number | null = null;
 
@@ -4754,7 +5062,6 @@ export function registerRoutes(app: Express): void {
           );
           autoRepeatedId = Number(repInfo.lastInsertRowid);
         } else {
-          // Record into memorization_records + award memorization points
           await tx.run(
             `INSERT INTO memorization_records (
               student_id, group_id, surah_name, ayah_from, ayah_to, pages_count, grade, score,
@@ -4772,17 +5079,21 @@ export function registerRoutes(app: Express): void {
             req.auth!.label,
             now
           );
+        }
 
+        if (earnedPoints !== 0) {
+          const category = earnedPoints > 0 ? 'memorization' : 'repetition_deduction';
           await tx.run(
             `INSERT INTO points_transactions (
               student_id, category, amount, attendance_date, reference_id, reason,
               created_by_role, created_by_id, created_by_label, created_at
-            ) VALUES (?, 'memorization', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             wird.student_id,
+            category,
             earnedPoints,
             todayCairo,
             `wird:${wirdId}`,
-            `تسميع ${typeLabel} (${wird.content_title}) — الدرجة ${numericScore}/10`,
+            `تسميع ${typeLabel} (${wird.content_title}) — ${isRepeat ? 'إعادة' : `الدرجة ${numericScore}/10`} (${evaluated.totalWirdsInSession} أوراد · قيمة الورد ${ev.unitPoints})`,
             req.auth!.role,
             req.auth!.userId || req.auth!.teamSessionId || null,
             req.auth!.label,
@@ -4793,12 +5104,13 @@ export function registerRoutes(app: Express): void {
         return { autoRepeatedId };
       });
 
+      const signedPts = formatPointsSigned(earnedPoints);
       await createNotification({
         userId: wird.student_id,
         title: isRepeat ? `إعادة تسميع ${typeLabel}` : `تقييم ${typeLabel}: ${numericScore}/10`,
         body: isRepeat
-          ? `تم رصد (إعادة) في ${typeLabel} "${wird.content_title}"، وتم إضافته تلقائياً لتسميع اليوم التالي (${nextTargetDate}).`
-          : `أحسنت! حصلت على ${numericScore}/10 في ${typeLabel} "${wird.content_title}" (+${earnedPoints} نقطة).`,
+          ? `تم رصد (إعادة) في ${typeLabel} "${wird.content_title}" (${signedPts} نقطة)، وتم إضافته تلقائياً لتسميع اليوم التالي (${nextTargetDate}).`
+          : `تقييم ${typeLabel} "${wird.content_title}": ${numericScore}/10 (${signedPts} نقطة من أصل ${ev.unitPoints}).`,
         type: isRepeat ? 'warning' : 'success',
       });
 
@@ -4809,7 +5121,7 @@ export function registerRoutes(app: Express): void {
         action: isRepeat ? 'wird_graded_repeat' : 'wird_graded_passed',
         targetType: 'student_wird',
         targetId: wirdId,
-        details: `${student.full_name} — ${typeLabel} (${wird.content_title}): ${normalized}`,
+        details: `${student.full_name} — ${typeLabel} (${wird.content_title}): ${normalized} (${signedPts} نقطة)`,
       });
 
       broadcastCommunityEvent('platform:data_changed', { reason: 'wird_graded', studentId: wird.student_id });
@@ -4818,12 +5130,15 @@ export function registerRoutes(app: Express): void {
         isRepeat,
         grade: normalized,
         numericScore,
+        unitPoints: ev.unitPoints,
+        pointsAwarded: earnedPoints,
+        sessionWirdCount: evaluated.totalWirdsInSession,
         autoRepeatedId: result.autoRepeatedId,
         nextTargetDate,
         needsNextDayAssignment: !isRepeat,
         promptMessage: isRepeat
-          ? `تم رصد (إعادة) وتمت إعادة وضع نفس ${typeLabel} تلقائياً للطالب في اليوم التالي.`
-          : `تم رصد الدرجة (${numericScore}/10). ضع الآن حفظ الطالب لليوم التالي لهذا الـ${typeLabel}.`,
+          ? `تم رصد (إعادة) (${signedPts} نقطة) وتمت إعادة وضع نفس ${typeLabel} تلقائياً للطالب في اليوم التالي.`
+          : `تم رصد الدرجة (${numericScore}/10) واحتساب ${signedPts} نقطة. ضع الآن حفظ الطالب لليوم التالي لهذا الـ${typeLabel}.`,
       });
     })
   );

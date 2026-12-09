@@ -45,6 +45,13 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiRequest, formatArabicDateTime } from '../lib/api';
+import {
+  evaluateWirdSession,
+  formatPointsSigned,
+  partitionStudentWirds,
+  roundToOneDecimal,
+  type WirdGradeChoice,
+} from '../lib/wirdScoring';
 import type {
   AuthSession,
   AuthUser,
@@ -382,6 +389,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     Array<{ tempId: string; wirdType: 'madi' | 'lawh'; contentTitle: string; notes: string; targetDate: string }>
   >([]);
   const [nextWirdInputs, setNextWirdInputs] = useState<Record<number, { contentTitle: string; targetDate: string }>>({});
+  const [sessionGrades, setSessionGrades] = useState<Record<number, WirdGradeChoice>>({});
+  const [savingWirdSession, setSavingWirdSession] = useState(false);
   const [quickAttLoadingId, setQuickAttLoadingId] = useState<number | null>(null);
   const [studentSearch, setStudentSearch] = useState('');
 
@@ -420,6 +429,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       hasLoadedOverviewRef.current = true;
       lastOverviewAtRef.current = Date.now();
       setData(ov);
+      setSelectedWirdStudent((prev) => (prev ? ov.students.find((s) => s.id === prev.id) || prev : null));
       if (!settingsDirtyRef.current) {
         setSettingsDraft(ov.settings);
       }
@@ -735,6 +745,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEditStudentPhone(student.phone || '');
     setWirdNotice(null);
     setWirdError(null);
+    setSessionGrades({});
+    setNextWirdInputs({});
     const tomorrow = getTomorrowDateStr(data?.stats.todayCairo);
     setWirdDraftItems([
       {
@@ -816,33 +828,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleGradeWird = async (wird: StudentWird, grade: '10' | '9' | '8' | '7' | 'إعادة') => {
+  const handleToggleSessionGrade = (wirdId: number, grade: WirdGradeChoice) => {
+    setSessionGrades((prev) => {
+      if (prev[wirdId] === grade) {
+        const next = { ...prev };
+        delete next[wirdId];
+        return next;
+      }
+      return { ...prev, [wirdId]: grade };
+    });
+  };
+
+  const handleSaveWirdSession = async () => {
     if (!selectedWirdStudent) return;
+    const todayCairo = data?.stats.todayCairo || new Date().toISOString().slice(0, 10);
+    const { currentSessionPending } = partitionStudentWirds(studentWirds, todayCairo);
+    const items = currentSessionPending
+      .filter((w) => sessionGrades[w.id])
+      .map((w) => ({ wirdId: w.id, grade: sessionGrades[w.id] }));
+
+    if (items.length === 0) {
+      setWirdError('يرجى اختيار الدرجة لورد واحد على الأقل قبل حفظ التسميع.');
+      return;
+    }
+
+    setSavingWirdSession(true);
     setWirdError(null);
+    setWirdNotice(null);
     try {
       const res = await apiRequest<{
         ok: boolean;
-        isRepeat: boolean;
-        needsNextDayAssignment: boolean;
-        nextTargetDate: string;
+        sessionWirdCount: number;
+        unitPoints: number;
+        totalPoints: number;
+        items: Array<{
+          wirdId: number;
+          isRepeat: boolean;
+          nextTargetDate: string;
+        }>;
         promptMessage: string;
-      }>(`/api/admin/wirds/${wird.id}/grade`, {
+      }>('/api/admin/wirds/grade-session', {
         method: 'POST',
-        body: JSON.stringify({ grade }),
+        body: JSON.stringify({
+          studentId: selectedWirdStudent.id,
+          items,
+        }),
       });
+
       setWirdNotice(res.promptMessage);
-      if (res.needsNextDayAssignment) {
-        setNextWirdInputs((prev) => ({
-          ...prev,
-          [wird.id]: {
-            contentTitle: '',
-            targetDate: res.nextTargetDate || getTomorrowDateStr(data?.stats.todayCairo),
-          },
-        }));
-      }
+      setSessionGrades((prev) => {
+        const next = { ...prev };
+        for (const it of items) {
+          delete next[it.wirdId];
+        }
+        return next;
+      });
+      setNextWirdInputs((prev) => {
+        const next = { ...prev };
+        for (const graded of res.items) {
+          if (!graded.isRepeat) {
+            next[graded.wirdId] = {
+              contentTitle: '',
+              targetDate: graded.nextTargetDate || getTomorrowDateStr(data?.stats.todayCairo),
+            };
+          }
+        }
+        return next;
+      });
+
       await Promise.all([loadStudentWirds(selectedWirdStudent.id), loadOverview()]);
     } catch (err) {
-      setWirdError(err instanceof Error ? err.message : 'تعذر رصد الدرجة.');
+      setWirdError(err instanceof Error ? err.message : 'تعذر حفظ جلسة التسميع.');
+    } finally {
+      setSavingWirdSession(false);
     }
   };
 
@@ -3706,82 +3764,270 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </form>
 
-            {/* Pending Wirds awaiting Sheikh/Teacher listening & grading */}
-            <div className="space-y-2.5">
-              <h4 className="text-sm font-extrabold text-slate-900">
-                التسميع المطلوب من الطالب حالياً ({studentWirds.filter((w) => w.status === 'pending').length})
-              </h4>
-              {wirdsLoading ? (
-                <div className="text-xs text-slate-500 py-4 text-center">جاري التحميل...</div>
-              ) : studentWirds.filter((w) => w.status === 'pending').length === 0 ? (
-                <div className="rounded-2xl bg-[#F8FAFC] p-4 text-center text-xs text-slate-500">
-                  لا يوجد ماضي أو لوح معلق للتسميع حالياً. أضف من النموذج أعلاه.
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {studentWirds
-                    .filter((w) => w.status === 'pending')
-                    .map((w) => (
-                      <div
-                        key={w.id}
-                        className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      >
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
-                                w.wird_type === 'madi'
-                                  ? 'bg-emerald-50 text-emerald-800'
-                                  : 'bg-sky-50 text-[#0086BA]'
+            {/* Pending Wirds awaiting Sheikh/Teacher listening & grading with Live Relative 30-Point Calculation */}
+            {(() => {
+              const todayCairo = data?.stats.todayCairo || new Date().toISOString().slice(0, 10);
+              const { currentSessionPending, nextSessionPending, sessionTotalWirds } = partitionStudentWirds(
+                studentWirds,
+                todayCairo
+              );
+              const totalSessionCount = Math.max(1, sessionTotalWirds);
+              const unitPointsDisplay = roundToOneDecimal(30 / totalSessionCount);
+              const selectedInputs = currentSessionPending
+                .filter((w) => Boolean(sessionGrades[w.id]))
+                .map((w) => ({ wirdId: w.id, grade: sessionGrades[w.id] }));
+              const sessionPreview =
+                selectedInputs.length > 0 ? evaluateWirdSession(selectedInputs, totalSessionCount) : null;
+              const previewItemById = new Map(sessionPreview?.items.map((it) => [it.wirdId, it]) || []);
+
+              return (
+                <div className="space-y-4">
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-extrabold text-slate-900">
+                          جلسة التسميع والمراجعة الحالية ({currentSessionPending.length})
+                        </h4>
+                        {currentSessionPending.length > 0 && (
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            نظام النقاط النسبية (30 نقطة ÷ {totalSessionCount} أوراد ={' '}
+                            <strong className="font-mono-num text-emerald-700">{unitPointsDisplay} نقطة</strong> للورد الواحد)
+                            · 10: كامل القيمة · 9: ثلثا القيمة · 8: ثلث القيمة · 7: 0 · إعادة / أقل من 7: خصم قيمة الورد
+                          </p>
+                        )}
+                      </div>
+                      {currentSessionPending.length > 0 && (
+                        <span className="rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 font-mono-num text-xs font-extrabold text-emerald-800">
+                          قيمة الورد: {unitPointsDisplay} نقطة
+                        </span>
+                      )}
+                    </div>
+
+                    {wirdsLoading ? (
+                      <div className="text-xs text-slate-500 py-4 text-center">جاري التحميل...</div>
+                    ) : currentSessionPending.length === 0 ? (
+                      <div className="rounded-2xl bg-[#F8FAFC] p-4 text-center text-xs text-slate-500">
+                        لا يوجد ماضي أو لوح معلق للتسميع في الجلسة الحالية. أضف من النموذج أعلاه.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {currentSessionPending.map((w) => {
+                          const selectedGrade = sessionGrades[w.id];
+                          const evaluatedItem = previewItemById.get(w.id);
+
+                          return (
+                            <div
+                              key={w.id}
+                              className={`rounded-2xl border p-4 transition ${
+                                selectedGrade
+                                  ? selectedGrade === 'إعادة'
+                                    ? 'border-amber-300 bg-amber-50/40'
+                                    : 'border-emerald-300 bg-emerald-50/30'
+                                  : 'border-slate-200 bg-white'
                               }`}
                             >
-                              {w.wird_type === 'madi' ? 'ماضي' : 'لوح'}
-                            </span>
-                            <span className="font-bold text-sm text-slate-900">{w.content_title}</span>
-                            {Boolean(w.is_repeat_carryover) && (
-                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
-                                <RotateCcw className="h-3 w-3" /> إعادة من اليوم السابق
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 text-[11px] text-slate-500">
-                            الموعد: <span className="font-mono-num">{w.target_date}</span>
-                            {w.notes ? ` · ${w.notes}` : ''}
-                          </div>
-                        </div>
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span
+                                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                                        w.wird_type === 'madi'
+                                          ? 'bg-emerald-50 text-emerald-800'
+                                          : 'bg-sky-50 text-[#0086BA]'
+                                      }`}
+                                    >
+                                      {w.wird_type === 'madi' ? 'ماضي' : 'لوح'}
+                                    </span>
+                                    <span className="font-bold text-sm text-slate-900">{w.content_title}</span>
+                                    <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono-num text-[11px] font-bold text-slate-700">
+                                      قيمته: {unitPointsDisplay} نقطة
+                                    </span>
+                                    {Boolean(w.is_repeat_carryover) && (
+                                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                        <RotateCcw className="h-3 w-3" /> إعادة من اليوم السابق
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-2">
+                                    <span>
+                                      الموعد: <span className="font-mono-num">{w.target_date}</span>
+                                    </span>
+                                    {w.notes && <span>· {w.notes}</span>}
+                                    {evaluatedItem && (
+                                      <span
+                                        dir="ltr"
+                                        className={`rounded-lg px-2 py-0.5 font-mono-num text-xs font-extrabold ${
+                                          evaluatedItem.points > 0
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : evaluatedItem.points < 0
+                                            ? 'bg-rose-100 text-rose-800'
+                                            : 'bg-slate-200 text-slate-700'
+                                        }`}
+                                      >
+                                        {formatPointsSigned(evaluatedItem.points)} نقطة
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {(['10', '9', '8', '7'] as const).map((g) => (
-                            <button
-                              key={g}
-                              type="button"
-                              onClick={() => handleGradeWird(w, g)}
-                              className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-1.5 font-mono-num text-xs font-extrabold text-emerald-800 hover:bg-emerald-600 hover:text-white transition cursor-pointer"
-                            >
-                              {g}
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => handleGradeWird(w, 'إعادة')}
-                            className="rounded-lg bg-amber-50 border border-amber-300 px-3 py-1.5 text-xs font-extrabold text-amber-900 hover:bg-amber-500 hover:text-white transition cursor-pointer"
-                          >
-                            إعادة
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteWird(w.id)}
-                            className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
-                            title="حذف"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {(['10', '9', '8', '7'] as const).map((g) => {
+                                    const isActive = selectedGrade === g;
+                                    return (
+                                      <button
+                                        key={g}
+                                        type="button"
+                                        onClick={() => handleToggleSessionGrade(w.id, g)}
+                                        className={`rounded-lg border px-3 py-1.5 font-mono-num text-xs font-extrabold transition cursor-pointer ${
+                                          isActive
+                                            ? 'bg-emerald-700 border-emerald-700 text-white shadow-xs'
+                                            : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-600 hover:text-white'
+                                        }`}
+                                      >
+                                        {g}
+                                      </button>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleSessionGrade(w.id, 'إعادة')}
+                                    title="إعادة (أو أقل من 7 من 10): خصم قيمة الورد كاملة وترحيل للغد"
+                                    className={`rounded-lg border px-3 py-1.5 text-xs font-extrabold transition cursor-pointer ${
+                                      selectedGrade === 'إعادة'
+                                        ? 'bg-rose-600 border-rose-600 text-white shadow-xs'
+                                        : 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-500 hover:text-white'
+                                    }`}
+                                  >
+                                    إعادة (&lt;7)
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteWird(w.id)}
+                                    className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                                    title="حذف"
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {/* Live Session Relative Score Summary & Save Bar */}
+                        <div className="rounded-2xl border-2 border-emerald-200 bg-gradient-to-l from-emerald-50/80 via-white to-sky-50/70 p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="space-y-1">
+                              <div className="text-xs font-extrabold text-slate-800">
+                                ملخص احتساب النقاط النسبية للجلسة ({selectedInputs.length} من{' '}
+                                {currentSessionPending.length} مرصودة)
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                عدد الأوراد المقررة: <strong className="font-mono-num">{totalSessionCount}</strong> ·
+                                قيمة الورد الواحد:{' '}
+                                <strong className="font-mono-num text-emerald-800">{unitPointsDisplay} نقطة</strong>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              <div className="text-left">
+                                <div className="text-[11px] font-bold text-slate-500">المجموع النهائي للجلسة</div>
+                                <div
+                                  dir="ltr"
+                                  className={`font-mono-num text-lg font-extrabold ${
+                                    !sessionPreview
+                                      ? 'text-slate-400'
+                                      : sessionPreview.totalPoints > 0
+                                      ? 'text-emerald-700'
+                                      : sessionPreview.totalPoints < 0
+                                      ? 'text-rose-700'
+                                      : 'text-slate-700'
+                                  }`}
+                                >
+                                  {sessionPreview ? `${formatPointsSigned(sessionPreview.totalPoints)} نقطة` : '0 نقطة'}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={!sessionPreview || savingWirdSession}
+                                onClick={handleSaveWirdSession}
+                                className="rounded-xl bg-emerald-700 px-5 py-2.5 text-xs font-extrabold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                              >
+                                {savingWirdSession ? 'جاري الحفظ...' : 'حفظ التسميع واحتساب النقاط'}
+                              </button>
+                            </div>
+                          </div>
+
+                          {sessionPreview && (
+                            <div className="flex flex-wrap gap-1.5 border-t border-emerald-100 pt-2.5">
+                              {sessionPreview.items.map((it) => {
+                                const w = currentSessionPending.find((p) => p.id === it.wirdId);
+                                return (
+                                  <span
+                                    key={`sum_${it.wirdId}`}
+                                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                                      it.points > 0
+                                        ? 'bg-emerald-100/80 text-emerald-900'
+                                        : it.points < 0
+                                        ? 'bg-rose-100/80 text-rose-900'
+                                        : 'bg-slate-100 text-slate-700'
+                                    }`}
+                                  >
+                                    <span>{w?.content_title || `#${it.wirdId}`}:</span>
+                                    <span>{it.isRepeat ? 'إعادة' : `${it.numericScore}/10`}</span>
+                                    <span dir="ltr" className="font-mono-num font-extrabold">
+                                      ({formatPointsSigned(it.points)})
+                                    </span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
                       </div>
-                    ))}
+                    )}
+                  </div>
+
+                  {/* Next-session follow-up or carryover wirds created today */}
+                  {nextSessionPending.length > 0 && (
+                    <div className="space-y-2 border-t border-slate-100 pt-3">
+                      <h4 className="text-xs font-extrabold text-[#0077A8]">
+                        أوراد الجلسة القادمة (مُرحّلة أو مضافة لليوم التالي — {nextSessionPending.length})
+                      </h4>
+                      <div className="space-y-1.5">
+                        {nextSessionPending.map((w) => (
+                          <div
+                            key={w.id}
+                            className="rounded-xl border border-sky-100 bg-sky-50/40 px-3.5 py-2 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full bg-white px-2 py-0.5 font-bold text-slate-700">
+                                {w.wird_type === 'madi' ? 'ماضي' : 'لوح'}
+                              </span>
+                              <span className="font-bold text-slate-900">{w.content_title}</span>
+                              {Boolean(w.is_repeat_carryover) && (
+                                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">
+                                  إعادة تلقائية
+                                </span>
+                              )}
+                              <span className="font-mono-num text-slate-500">{w.target_date}</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteWird(w.id)}
+                              className="rounded-lg p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              title="حذف"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
 
             {/* Recent Graded History */}
             {studentWirds.filter((w) => w.status === 'graded').length > 0 && (
@@ -3800,15 +4046,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {w.content_title}
                           <span className="text-slate-400 mr-2 font-mono-num">{w.target_date}</span>
                         </div>
-                        <span
-                          className={`rounded-full px-2.5 py-0.5 font-bold ${
-                            w.grade === 'إعادة'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          {w.grade === 'إعادة' ? 'إعادة (تم التكرار تلقائياً)' : `${w.grade}/10`}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {w.points_awarded !== null && w.points_awarded !== undefined && (
+                            <span
+                              dir="ltr"
+                              className={`rounded-full px-2 py-0.5 font-mono-num font-bold ${
+                                w.points_awarded > 0
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : w.points_awarded < 0
+                                  ? 'bg-rose-50 text-rose-700'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              {formatPointsSigned(w.points_awarded)}
+                            </span>
+                          )}
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 font-bold ${
+                              w.grade === 'إعادة'
+                                ? 'bg-amber-50 text-amber-800'
+                                : 'bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            {w.grade === 'إعادة' ? 'إعادة (تم التكرار تلقائياً)' : `${w.grade}/10`}
+                          </span>
+                        </div>
                       </div>
                     ))}
                 </div>

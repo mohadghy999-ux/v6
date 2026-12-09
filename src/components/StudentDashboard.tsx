@@ -148,7 +148,7 @@ interface StudentDashboardPayload {
 
 const CATEGORY_LABELS: Record<string, string> = {
   memorization: 'نقاط الحفظ',
-  repetition_deduction: 'خصم التكرار (-5)',
+  repetition_deduction: 'خصم التكرار والإعادة',
   absence_deduction: 'خصم الغياب (-20)',
   reward: 'مكافآت إضافية',
   admin_adjustment: 'تعديلات إدارية',
@@ -736,11 +736,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                       <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
                         <div className="text-[11px] font-semibold text-slate-500">نقاط الحفظ</div>
                         <div className="mt-1 font-mono-num text-lg font-extrabold text-emerald-600">
-                          +{data.points.memorizationPoints}
+                          {data.points.memorizationPoints > 0 ? `+${data.points.memorizationPoints}` : data.points.memorizationPoints}
                         </div>
                       </div>
                       <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">خصومات التكرار (-5)</div>
+                        <div className="text-[11px] font-semibold text-slate-500">خصومات التكرار والإعادة</div>
                         <div className="mt-1 font-mono-num text-lg font-extrabold text-amber-600">
                           {data.points.repetitionDeductions}
                         </div>
@@ -874,15 +874,31 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                                   </div>
                                 </div>
                               </div>
-                              <span
-                                className={`rounded-full px-3 py-1 text-xs font-extrabold font-mono-num ${
-                                  w.grade === 'إعادة'
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                }`}
-                              >
-                                {w.grade === 'إعادة' ? 'إعادة' : `${w.grade}/10`}
-                              </span>
+                              <div className="flex items-center gap-2">
+                                {w.points_awarded !== null && w.points_awarded !== undefined && (
+                                  <span
+                                    dir="ltr"
+                                    className={`rounded-full px-2.5 py-1 text-xs font-extrabold font-mono-num ${
+                                      w.points_awarded > 0
+                                        ? 'bg-emerald-50 text-emerald-700'
+                                        : w.points_awarded < 0
+                                        ? 'bg-rose-50 text-rose-700'
+                                        : 'bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    {w.points_awarded > 0 ? `+${w.points_awarded}` : w.points_awarded} نقطة
+                                  </span>
+                                )}
+                                <span
+                                  className={`rounded-full px-3 py-1 text-xs font-extrabold font-mono-num ${
+                                    w.grade === 'إعادة'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                                >
+                                  {w.grade === 'إعادة' ? 'إعادة' : `${w.grade}/10`}
+                                </span>
+                              </div>
                             </div>
                           ))}
                       </div>
