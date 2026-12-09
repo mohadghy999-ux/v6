@@ -581,6 +581,7 @@ const SQLITE_SCHEMA_SQL = `
     student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     attendance_date TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'excused')),
+    is_late INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
     recorded_by_role TEXT NOT NULL,
     recorded_by_label TEXT NOT NULL,
@@ -1017,6 +1018,7 @@ const POSTGRES_SCHEMA_SQL = `
     student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     attendance_date TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'excused')),
+    is_late INTEGER NOT NULL DEFAULT 0,
     reason TEXT,
     recorded_by_role TEXT NOT NULL,
     recorded_by_label TEXT NOT NULL,
@@ -1300,6 +1302,7 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS unit_points DOUBLE PRECISION;`);
       await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS points_awarded DOUBLE PRECISION;`);
       await client.query(`ALTER TABLE student_wirds ADD COLUMN IF NOT EXISTS session_wird_count INTEGER;`);
+      await client.query(`ALTER TABLE attendance_records ADD COLUMN IF NOT EXISTS is_late INTEGER NOT NULL DEFAULT 0;`);
       await client.query(`
         DO $$
         BEGIN
@@ -1557,6 +1560,10 @@ export async function initDatabase(): Promise<void> {
   }
   if (!wirdCols.some((c) => c.name === 'session_wird_count')) {
     await db.exec(`ALTER TABLE student_wirds ADD COLUMN session_wird_count INTEGER;`);
+  }
+  const attCols = await db.all<{ name: string }>(`PRAGMA table_info(attendance_records)`);
+  if (!attCols.some((c) => c.name === 'is_late')) {
+    await db.exec(`ALTER TABLE attendance_records ADD COLUMN is_late INTEGER NOT NULL DEFAULT 0;`);
   }
 
   if (!process.env.SESSION_SECRET?.trim()) {

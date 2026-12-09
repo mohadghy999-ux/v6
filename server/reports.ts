@@ -140,11 +140,13 @@ export async function buildDailyAbsenceReport(settingsOverride?: MessagingSettin
      ORDER BY g.name ASC, u.full_name ASC`
   );
 
-  const todayAtt = await db.all<{ student_id: number; status: string }>(
-    `SELECT student_id, status FROM attendance_records WHERE attendance_date = ?`,
+  const todayAtt = await db.all<{ student_id: number; status: string; is_late?: number }>(
+    `SELECT student_id, status, is_late FROM attendance_records WHERE attendance_date = ?`,
     todayCairo
   );
-  const attMap = new Map<number, string>(todayAtt.map((a) => [a.student_id, a.status]));
+  const attMap = new Map<number, { status: string; is_late: number }>(
+    todayAtt.map((a) => [a.student_id, { status: a.status, is_late: Number(a.is_late || 0) }])
+  );
 
   const todayRecs = await db.all<{ student_id: number }>(
     `SELECT DISTINCT student_id FROM memorization_records WHERE recorded_date = ?`,
@@ -155,14 +157,17 @@ export async function buildDailyAbsenceReport(settingsOverride?: MessagingSettin
   const absentList: typeof activeStudents = [];
   const unmarkedList: typeof activeStudents = [];
   let presentCount = 0;
+  let lateCount = 0;
   let excusedCount = 0;
 
   for (const st of activeStudents) {
-    const status = attMap.get(st.id);
+    const rec = attMap.get(st.id);
+    const status = rec?.status;
     if (status === 'absent') {
       absentList.push(st);
     } else if (status === 'present' || recitedSet.has(st.id)) {
       presentCount++;
+      if (rec?.is_late) lateCount++;
     } else if (status === 'excused') {
       excusedCount++;
     } else {
@@ -191,7 +196,7 @@ export async function buildDailyAbsenceReport(settingsOverride?: MessagingSettin
     ``,
     `📊 *ملخص الحضور:*`,
     `• إجمالي الطلاب الملتزمين: ${activeStudents.length}`,
-    `• الحاضرون: ${presentCount}`,
+    `• الحاضرون: ${presentCount}${lateCount > 0 ? ` (منهم ${lateCount} متأخر)` : ''}`,
     `• غياب بعذر: ${excusedCount}`,
     `• *الغائبون / لم يحضروا حتى الآن: ${combinedAbsent.length}*`,
     ``,
@@ -202,7 +207,7 @@ export async function buildDailyAbsenceReport(settingsOverride?: MessagingSettin
   } else {
     lines.push('📌 *قائمة الطلاب الغائبين اليوم:*');
     combinedAbsent.forEach((st, idx) => {
-      const tag = attMap.get(st.id) === 'absent' ? 'غائب مسجل' : 'لم يحضر بعد';
+      const tag = attMap.get(st.id)?.status === 'absent' ? 'غائب مسجل' : 'لم يحضر بعد';
       lines.push(
         `${idx + 1}. *${st.full_name}* (${st.student_code}) — ${st.group_name || 'بدون حلقة'} [${tag}]`
       );
@@ -278,7 +283,7 @@ function formatWeeklyStudentReportMessage(params: {
   balance: number;
   weeklyGained: number;
   weeklyDeducted: number;
-  attRows: Array<{ status: string }>;
+  attRows: Array<{ status: string; is_late?: number }>;
   memRows: Array<{
     surah_name: string;
     pages_count: number;
@@ -295,6 +300,7 @@ function formatWeeklyStudentReportMessage(params: {
 }): string {
   const { student, startDate, endDate, balance, weeklyGained, weeklyDeducted, attRows, memRows, weeklyWirds } = params;
   const presentDays = attRows.filter((a) => a.status === 'present').length;
+  const lateDays = attRows.filter((a) => a.status === 'present' && Number(a.is_late || 0) === 1).length;
   const absentDays = attRows.filter((a) => a.status === 'absent').length;
   const excusedDays = attRows.filter((a) => a.status === 'excused').length;
 
@@ -326,7 +332,7 @@ function formatWeeklyStudentReportMessage(params: {
     `📚 *الحلقة:* ${student.group_name || 'غير محددة'}${student.teacher_name ? ` · المعلم: ${student.teacher_name}` : ''}`,
     ``,
     `📅 *ملخص الحضور والانضباط (آخر 7 أيام):*`,
-    `• أيام الحضور: ${presentDays}`,
+    `• أيام الحضور: ${presentDays}${lateDays > 0 ? ` (تأخير: ${lateDays})` : ''}`,
     `• أيام الغياب: ${absentDays}`,
     `• غياب بعذر: ${excusedDays}`,
     ``,
@@ -412,8 +418,8 @@ export async function buildWeeklyStudentReport(studentId: number): Promise<{
     endDate
   );
 
-  const attRows = await db.all<{ status: string }>(
-    `SELECT status FROM attendance_records
+  const attRows = await db.all<{ status: string; is_late?: number }>(
+    `SELECT status, is_late FROM attendance_records
      WHERE student_id = ? AND attendance_date >= ? AND attendance_date <= ?`,
     studentId,
     startDate,
@@ -530,10 +536,10 @@ export async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): P
            GROUP BY student_id`,
       ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
     ),
-    db.all<{ student_id: number; status: string }>(
+    db.all<{ student_id: number; status: string; is_late?: number }>(
       onlyStudentId
-        ? `SELECT student_id, status FROM attendance_records WHERE student_id = ? AND attendance_date >= ? AND attendance_date <= ?`
-        : `SELECT student_id, status FROM attendance_records WHERE attendance_date >= ? AND attendance_date <= ?`,
+        ? `SELECT student_id, status, is_late FROM attendance_records WHERE student_id = ? AND attendance_date >= ? AND attendance_date <= ?`
+        : `SELECT student_id, status, is_late FROM attendance_records WHERE attendance_date >= ? AND attendance_date <= ?`,
       ...(onlyStudentId ? [onlyStudentId, startDate, endDate] : [startDate, endDate])
     ),
     db.all<{
@@ -582,10 +588,10 @@ export async function buildAllWeeklyStudentReportsMap(onlyStudentId?: number): P
       { gained: Number(r.gained || 0), deducted: Number(r.deducted || 0) },
     ])
   );
-  const attByStudent = new Map<number, Array<{ status: string }>>();
+  const attByStudent = new Map<number, Array<{ status: string; is_late?: number }>>();
   for (const r of attRowsAll) {
     const arr = attByStudent.get(r.student_id) || [];
-    arr.push({ status: r.status });
+    arr.push({ status: r.status, is_late: r.is_late });
     attByStudent.set(r.student_id, arr);
   }
   const memByStudent = new Map<number, typeof memRowsAll>();

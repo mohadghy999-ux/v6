@@ -194,6 +194,7 @@ interface AdminOverviewData {
     student_code: string;
     attendance_date: string;
     status: string;
+    is_late?: number;
     reason: string | null;
     recorded_by_label: string;
     is_auto: number;
@@ -350,7 +351,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [attForm, setAttForm] = useState({
     studentId: '',
     attendanceDate: '',
-    status: 'absent' as 'present' | 'absent' | 'excused',
+    status: 'absent' as 'present' | 'absent' | 'excused' | 'late',
     reason: '',
   });
   const [ptsForm, setPtsForm] = useState({
@@ -670,6 +671,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         deductionApplied: boolean;
         alreadyDeducted: boolean;
         reversalApplied: boolean;
+        lateDeductionApplied?: boolean;
+        alreadyLateDeducted?: boolean;
+        lateReversalApplied?: boolean;
       }>('/api/admin/attendance', {
         method: 'POST',
         body: JSON.stringify(attForm),
@@ -678,8 +682,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         showSuccess('تم تسجيل الغياب المؤكد وخصم 20 نقطة في دفتر النقاط.');
       } else if (res.alreadyDeducted) {
         showSuccess('الطالب مسجل غائب بالفعل لهذا التاريخ — لم يتم تكرار خصم الـ 20 نقطة.');
-      } else if (res.reversalApplied) {
-        showSuccess('تم تصحيح حالة الحضور وإنشاء معاملة عكسية (+20 نقطة) دون حذف السجل الأصلي.');
+      } else if (res.lateDeductionApplied) {
+        showSuccess('تم تسجيل تأخير الطالب وخصم 10 نقاط في دفتر النقاط.');
+      } else if (res.alreadyLateDeducted) {
+        showSuccess('الطالب مسجل متأخر بالفعل لهذا التاريخ — لم يتم تكرار خصم الـ 10 نقاط.');
+      } else if (res.reversalApplied || res.lateReversalApplied) {
+        const refunded = (res.reversalApplied ? 20 : 0) + (res.lateReversalApplied ? 10 : 0);
+        showSuccess(`تم تصحيح حالة الحضور وإنشاء معاملة عكسية (+${refunded} نقطة) دون حذف السجل الأصلي.`);
       } else {
         showSuccess('تم تحديث سجل الحضور بنجاح.');
       }
@@ -689,29 +698,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleQuickAttendance = async (studentId: number, status: 'present' | 'absent' | 'excused') => {
+  const handleQuickAttendance = async (
+    studentId: number,
+    status: 'present' | 'absent' | 'excused' | 'late',
+    options?: { clearLate?: boolean }
+  ) => {
     setQuickAttLoadingId(studentId);
     try {
       const targetDate = data?.stats.todayCairo || new Date().toISOString().slice(0, 10);
       const res = await apiRequest<{
+        isLate?: boolean;
         deductionApplied: boolean;
         alreadyDeducted: boolean;
         reversalApplied: boolean;
+        lateDeductionApplied?: boolean;
+        alreadyLateDeducted?: boolean;
+        lateReversalApplied?: boolean;
       }>('/api/admin/attendance', {
         method: 'POST',
         body: JSON.stringify({
           studentId,
           attendanceDate: targetDate,
           status,
-          reason: status === 'absent' ? 'تسجيل غياب من شريط الطالب' : '',
+          preserveLate: status === 'present' && !options?.clearLate,
+          reason:
+            status === 'absent'
+              ? 'تسجيل غياب من شريط الطالب'
+              : status === 'late'
+              ? 'تسجيل تأخير (-10 نقاط) من شريط الطالب'
+              : '',
         }),
       });
       if (res.deductionApplied) {
         showSuccess('تم تسجيل غياب الطالب وخصم 20 نقطة.');
       } else if (res.alreadyDeducted) {
         showSuccess('الطالب مسجل غائب بالفعل اليوم — لم يتكرر الخصم.');
-      } else if (res.reversalApplied) {
-        showSuccess('تم تعديل الحالة واسترداد الـ 20 نقطة للطالب.');
+      } else if (res.lateDeductionApplied) {
+        showSuccess('تم تسجيل حضور الطالب متأخراً وخصم 10 نقاط — يمكنك الآن تسميع الورد له.');
+      } else if (res.alreadyLateDeducted) {
+        showSuccess('الطالب مسجل متأخر بالفعل اليوم — لم يتكرر خصم الـ 10 نقاط.');
+      } else if (res.reversalApplied || res.lateReversalApplied) {
+        const refunded = (res.reversalApplied ? 20 : 0) + (res.lateReversalApplied ? 10 : 0);
+        showSuccess(`تم تعديل الحالة واسترداد +${refunded} نقطة للطالب.`);
+      } else if (status === 'present' && res.isLate) {
+        showSuccess('الطالب مسجل حاضر (متأخر -10 نقاط) بالفعل اليوم.');
       } else {
         showSuccess(status === 'present' ? 'تم تسجيل حضور الطالب.' : 'تم تسجيل الغياب بعذر.');
       }
@@ -1870,6 +1900,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-emerald-800">
                                 حاضر: {data.todayAttendance.filter((a) => a.status === 'present').length}
                               </span>
+                              <span className="rounded-full bg-orange-100 px-2.5 py-0.5 text-orange-800">
+                                متأخر: {data.todayAttendance.filter((a) => a.status === 'present' && Boolean(a.is_late)).length}
+                              </span>
                               <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-rose-800">
                                 غائب: {data.todayAttendance.filter((a) => a.status === 'absent').length}
                               </span>
@@ -1953,6 +1986,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               })
                               .map((st) => {
                                 const todayRec = data.todayAttendance.find((a) => a.student_id === st.id);
+                                const isLate = todayRec?.status === 'present' && Boolean(todayRec?.is_late);
                                 const isPresent = todayRec?.status === 'present';
                                 const isAbsent = todayRec?.status === 'absent';
                                 const isExcused = todayRec?.status === 'excused';
@@ -1973,6 +2007,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           <span className="font-bold text-slate-900 group-hover:text-[#0096D6]">
                                             {st.full_name}
                                           </span>
+                                          <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                                            <button
+                                              type="button"
+                                              disabled={isBusy}
+                                              onClick={() => void handleQuickAttendance(st.id, 'late')}
+                                              title={
+                                                isLate
+                                                  ? 'تم تسجيل حضور الطالب متأخراً وخصم 10 نقاط اليوم — يمكنه التسميع الآن'
+                                                  : `تسجيل تأخير للطالب ${st.full_name} وخصم 10 نقاط مع احتسابه حاضراً للتسميع`
+                                              }
+                                              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-extrabold transition whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                                                isLate
+                                                  ? 'bg-orange-600 text-white shadow-2xs'
+                                                  : 'border border-orange-200 bg-orange-50 text-orange-800 hover:bg-orange-100'
+                                              }`}
+                                            >
+                                              {isLate ? 'متأخر (-10) ✓' : 'متأخر (-10)'}
+                                            </button>
+                                            {isLate && (
+                                              <button
+                                                type="button"
+                                                disabled={isBusy}
+                                                onClick={() => void handleQuickAttendance(st.id, 'present', { clearLate: true })}
+                                                title="إلغاء خصم التأخير واسترداد +10 نقاط"
+                                                className="inline-flex items-center justify-center rounded-lg border border-orange-200 bg-white px-1.5 py-1 text-[11px] font-bold text-orange-700 hover:bg-orange-50 cursor-pointer disabled:opacity-50"
+                                              >
+                                                ×
+                                              </button>
+                                            )}
+                                          </div>
                                           {!isTeacher && st.telegram_chat_id && telegramStatus?.settings.hasTelegramBotToken && (
                                             <button
                                               type="button"
@@ -2852,11 +2916,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <select
                           value={attForm.status}
                           onChange={(e) =>
-                            setAttForm({ ...attForm, status: e.target.value as 'present' | 'absent' | 'excused' })
+                            setAttForm({
+                              ...attForm,
+                              status: e.target.value as 'present' | 'absent' | 'excused' | 'late',
+                            })
                           }
                           className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
                         >
-                          <option value="present">حاضر (أو تصحيح الغياب)</option>
+                          <option value="present">حاضر (أو تصحيح الغياب/التأخير)</option>
+                          <option value="late">متأخر (-10 نقاط)</option>
                           <option value="absent">غائب مؤكد (-20 نقطة)</option>
                           <option value="excused">غياب بعذر (استرداد إن وُجد خصم)</option>
                         </select>

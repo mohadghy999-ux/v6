@@ -106,8 +106,9 @@ export async function createNotification(params: {
 export async function markStudentAttendance(params: {
   studentId: number;
   attendanceDate: string;
-  status: 'present' | 'absent' | 'excused';
+  status: 'present' | 'absent' | 'excused' | 'late';
   reason?: string;
+  preserveLate?: boolean;
   recordedByRole: 'sheikh' | 'teacher' | 'team' | 'system';
   recordedById?: number | null;
   recordedByLabel: string;
@@ -115,9 +116,13 @@ export async function markStudentAttendance(params: {
   impersonationSessionId?: number | null;
 }): Promise<{
   status: string;
+  isLate: boolean;
   deductionApplied: boolean;
   alreadyDeducted: boolean;
   reversalApplied: boolean;
+  lateDeductionApplied: boolean;
+  alreadyLateDeducted: boolean;
+  lateReversalApplied: boolean;
 }> {
   const studentRow = await db.get<{ id: number }>(
     `SELECT id FROM users WHERE id = ? AND role = 'student'`,
@@ -126,6 +131,8 @@ export async function markStudentAttendance(params: {
   if (!studentRow) {
     throw new Error('لم يتم العثور على الطالب المطلوب لتسجيل الحضور.');
   }
+
+  const LATE_DEDUCTION_POINTS = 10;
 
   const result = await db.transaction(async (tx) => {
     const now = new Date().toISOString();
@@ -137,12 +144,34 @@ export async function markStudentAttendance(params: {
     const deductionAmount = -Math.abs(roundToOneDecimal(absPoints));
     const absenceLedgerAmountInt = -Math.max(1, Math.round(Math.abs(deductionAmount)));
 
+    const existingAtt = await tx.get<{ status: string; is_late?: number; reason: string | null }>(
+      `SELECT status, is_late, reason FROM attendance_records WHERE student_id = ? AND attendance_date = ?`,
+      params.studentId,
+      params.attendanceDate
+    );
+
+    const dbStatus: 'present' | 'absent' | 'excused' =
+      params.status === 'late' ? 'present' : params.status;
+    const keepExistingLate =
+      params.status === 'present' &&
+      Boolean(params.preserveLate) &&
+      existingAtt?.status === 'present' &&
+      Boolean(existingAtt?.is_late);
+    const isLateFlag = params.status === 'late' || keepExistingLate ? 1 : 0;
+    const effectiveReason =
+      params.status === 'late'
+        ? params.reason?.trim() || 'تأخر عن الحصة (-10 نقاط)'
+        : keepExistingLate
+        ? existingAtt?.reason || 'تأخر عن الحصة (-10 نقاط)'
+        : params.reason ?? null;
+
     await tx.run(
       `INSERT INTO attendance_records (
-        student_id, attendance_date, status, reason, recorded_by_role, recorded_by_label, is_auto, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        student_id, attendance_date, status, is_late, reason, recorded_by_role, recorded_by_label, is_auto, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(student_id, attendance_date) DO UPDATE SET
         status = excluded.status,
+        is_late = excluded.is_late,
         reason = excluded.reason,
         recorded_by_role = excluded.recorded_by_role,
         recorded_by_label = excluded.recorded_by_label,
@@ -150,8 +179,9 @@ export async function markStudentAttendance(params: {
         updated_at = excluded.updated_at`,
       params.studentId,
       params.attendanceDate,
-      params.status,
-      params.reason ?? null,
+      dbStatus,
+      isLateFlag,
+      effectiveReason,
       params.recordedByRole,
       params.recordedByLabel,
       params.isAuto ? 1 : 0,
@@ -162,8 +192,57 @@ export async function markStudentAttendance(params: {
     let deductionApplied = false;
     let alreadyDeducted = false;
     let reversalApplied = false;
+    let lateDeductionApplied = false;
+    let alreadyLateDeducted = false;
+    let lateReversalApplied = false;
+
+    const findActiveLateTx = async () =>
+      tx.get<{ id: number; amount: number }>(
+        `SELECT pt.id, pt.amount
+         FROM points_transactions pt
+         WHERE pt.student_id = ?
+           AND pt.attendance_date = ?
+           AND pt.reference_id LIKE 'late_deduct:%'
+           AND NOT EXISTS (
+             SELECT 1 FROM points_transactions rev
+             WHERE rev.reversed_transaction_id = pt.id
+           )
+         ORDER BY pt.id DESC
+         LIMIT 1`,
+        params.studentId,
+        params.attendanceDate
+      );
+
+    const reverseActiveLateTx = async (targetLabelAr: string) => {
+      const activeLate = await findActiveLateTx();
+      if (!activeLate) return;
+      const refundAmount = Math.abs(Number(activeLate.amount) || LATE_DEDUCTION_POINTS);
+      const revRef = `late_reversal:${activeLate.id}:${Date.now()}`;
+      const revReason = `معاملة عكسية لتصحيح التأخير بتاريخ ${params.attendanceDate} إلى (${targetLabelAr})${
+        params.reason ? ` — ${params.reason}` : ''
+      }`;
+      await tx.run(
+        `INSERT INTO points_transactions (
+          student_id, category, amount, attendance_date, reference_id, reason,
+          created_by_role, created_by_id, created_by_label, reversed_transaction_id, created_at
+        ) VALUES (?, 'reversal', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        params.studentId,
+        refundAmount,
+        params.attendanceDate,
+        revRef,
+        revReason,
+        params.recordedByRole,
+        params.recordedById ?? null,
+        params.recordedByLabel,
+        activeLate.id,
+        now
+      );
+      lateReversalApplied = true;
+    };
 
     if (params.status === 'absent') {
+      await reverseActiveLateTx('غائب');
+
       const activeAbsence = await tx.get<{ id: number }>(
         `SELECT id FROM absence_deduction_transactions
          WHERE student_id = ? AND attendance_date = ? AND status = 'active'`,
@@ -236,7 +315,12 @@ export async function markStudentAttendance(params: {
 
       if (activeAbsence) {
         const reversalAmount = Math.abs(activeAbsence.amount);
-        const statusAr = params.status === 'present' ? 'حاضر' : 'غياب بعذر مقبول';
+        const statusAr =
+          params.status === 'late'
+            ? 'حاضر متأخر'
+            : params.status === 'present'
+            ? 'حاضر'
+            : 'غياب بعذر مقبول';
         const reversalRef = `absence_reversal:${activeAbsence.id}:${Date.now()}`;
         const reversalReason = `معاملة عكسية لتصحيح الغياب بتاريخ ${params.attendanceDate} إلى (${statusAr})${
           params.reason ? ` — ${params.reason}` : ''
@@ -270,13 +354,60 @@ export async function markStudentAttendance(params: {
 
         reversalApplied = true;
       }
+
+      if (params.status === 'late') {
+        const activeLate = await findActiveLateTx();
+        if (activeLate) {
+          alreadyLateDeducted = true;
+        } else {
+          const priorLateRow = await tx.get<{ c: number }>(
+            `SELECT COUNT(*) as c FROM points_transactions
+             WHERE student_id = ? AND attendance_date = ? AND reference_id LIKE 'late_deduct:%'`,
+            params.studentId,
+            params.attendanceDate
+          );
+          const priorLateCount = Number(priorLateRow?.c || 0);
+          const lateRef =
+            priorLateCount === 0
+              ? `late_deduct:${params.studentId}:${params.attendanceDate}`
+              : `late_deduct:${params.studentId}:${params.attendanceDate}:v${priorLateCount + 1}`;
+          const lateReason =
+            params.reason && params.reason.trim().length > 0
+              ? `خصم تأخير (${params.attendanceDate}) — ${params.reason}`
+              : `خصم تأخير عن الحصة (-10 نقاط) بتاريخ ${params.attendanceDate}`;
+
+          await tx.run(
+            `INSERT INTO points_transactions (
+              student_id, category, amount, attendance_date, reference_id, reason,
+              created_by_role, created_by_id, created_by_label, created_at
+            ) VALUES (?, 'admin_adjustment', ?, ?, ?, ?, ?, ?, ?, ?)`,
+            params.studentId,
+            -LATE_DEDUCTION_POINTS,
+            params.attendanceDate,
+            lateRef,
+            lateReason,
+            params.recordedByRole,
+            params.recordedById ?? null,
+            params.recordedByLabel,
+            now
+          );
+          lateDeductionApplied = true;
+        }
+      } else if (!keepExistingLate) {
+        const targetLabelAr = params.status === 'present' ? 'حاضر' : 'غياب بعذر مقبول';
+        await reverseActiveLateTx(targetLabelAr);
+      }
     }
 
     return {
-      status: params.status,
+      status: dbStatus,
+      isLate: isLateFlag === 1,
       deductionApplied,
       alreadyDeducted,
       reversalApplied,
+      lateDeductionApplied,
+      alreadyLateDeducted,
+      lateReversalApplied,
     };
   });
 
@@ -287,9 +418,9 @@ export async function markStudentAttendance(params: {
     action: `attendance_${params.status}`,
     targetType: 'student',
     targetId: params.studentId,
-    details: `التاريخ: ${params.attendanceDate} | خصم: ${result.deductionApplied ? 'نعم' : 'لا'} | عكس: ${
-      result.reversalApplied ? 'نعم' : 'لا'
-    }`,
+    details: `التاريخ: ${params.attendanceDate} | خصم غياب: ${result.deductionApplied ? 'نعم' : 'لا'} | خصم تأخير: ${
+      result.lateDeductionApplied ? 'نعم' : 'لا'
+    } | عكس: ${result.reversalApplied || result.lateReversalApplied ? 'نعم' : 'لا'}`,
     impersonationSessionId: params.impersonationSessionId ?? null,
   });
 
@@ -307,6 +438,22 @@ export async function markStudentAttendance(params: {
       userId: params.studentId,
       title: 'استرداد نقاط الغياب (20 نقطة)',
       body: `تم تصحيح حالة حضورك بتاريخ ${params.attendanceDate} وإضافة معاملة عكسية بقيمة +20 نقطة إلى رصيدك.`,
+      type: 'success',
+    });
+  }
+
+  if (result.lateDeductionApplied) {
+    await createNotification({
+      userId: params.studentId,
+      title: 'خصم تأخير عن الحصة (10 نقاط)',
+      body: `تم تسجيل تأخرك بتاريخ ${params.attendanceDate} وخصم 10 نقاط من رصيدك.`,
+      type: 'warning',
+    });
+  } else if (result.lateReversalApplied && !result.deductionApplied) {
+    await createNotification({
+      userId: params.studentId,
+      title: 'استرداد نقاط التأخير (10 نقاط)',
+      body: `تم تصحيح حالة حضورك بتاريخ ${params.attendanceDate} وإضافة معاملة عكسية بقيمة +10 نقاط إلى رصيدك.`,
       type: 'success',
     });
   }

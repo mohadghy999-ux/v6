@@ -108,6 +108,7 @@ interface StudentDashboardPayload {
     id: number;
     attendance_date: string;
     status: 'present' | 'absent' | 'excused';
+    is_late?: number;
     reason: string | null;
     recorded_by_label: string;
     is_auto: number;
@@ -1001,7 +1002,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                               <tr key={att.id}>
                                 <td className="py-2.5 px-3 font-mono-num text-xs">{att.attendance_date}</td>
                                 <td className="py-2.5 px-3 font-medium">
-                                  {att.status === 'present' && <span className="text-emerald-700">حاضر</span>}
+                                  {att.status === 'present' && Boolean(att.is_late) && (
+                                    <span className="text-orange-700 font-bold">حاضر (متأخر -10 نقاط)</span>
+                                  )}
+                                  {att.status === 'present' && !att.is_late && (
+                                    <span className="text-emerald-700">حاضر</span>
+                                  )}
                                   {att.status === 'absent' && <span className="text-red-700">غائب (-20 نقطة)</span>}
                                   {att.status === 'excused' && <span className="text-amber-700">غياب بعذر</span>}
                                 </td>

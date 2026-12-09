@@ -125,7 +125,7 @@ export async function apiRequest<T = unknown>(
 
   const targetUrl = path.startsWith('http') ? path : `${API_BASE}${path}`;
   const controller = !options.signal ? new AbortController() : null;
-  const timeoutId = controller ? window.setTimeout(() => controller.abort(), 25_000) : null;
+  const timeoutId = controller ? window.setTimeout(() => controller.abort(), 35_000) : null;
   let res: Response;
   try {
     res = await fetch(targetUrl, {

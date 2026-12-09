@@ -721,7 +721,7 @@ export function registerRoutes(app: Express): void {
           timestamp: new Date().toISOString(),
           autoAbsence,
           telegram,
-          ...(canViewTg ? await getTelegramStatusPayload({ originUrl }) : {}),
+          ...(canViewTg ? await getTelegramStatusPayload({ originUrl, checkConnection: false }) : {}),
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'تعذر تشغيل فحص الجدولة التلقائية.';
@@ -3470,9 +3470,9 @@ export function registerRoutes(app: Express): void {
     authenticate,
     requireRoles('team', 'sheikh', 'teacher'),
     ah(async (req: AuthenticatedRequest, res) => {
-      const { studentId, attendanceDate, status, reason } = req.body || {};
+      const { studentId, attendanceDate, status, reason, preserveLate } = req.body || {};
       const sid = Number(studentId);
-      if (!Number.isInteger(sid) || sid <= 0 || !['present', 'absent', 'excused'].includes(status)) {
+      if (!Number.isInteger(sid) || sid <= 0 || !['present', 'absent', 'excused', 'late'].includes(status)) {
         res.status(400).json({ error: 'بيانات الحضور غير صالحة.' });
         return;
       }
@@ -3483,6 +3483,7 @@ export function registerRoutes(app: Express): void {
           studentId: sid,
           attendanceDate: dateStr,
           status,
+          preserveLate: Boolean(preserveLate),
           reason: typeof reason === 'string' ? reason.trim() : undefined,
           recordedByRole: req.auth!.role === 'student' ? 'system' : req.auth!.role,
           recordedById: req.auth!.userId || req.auth!.teamSessionId,
@@ -5452,7 +5453,10 @@ export function registerRoutes(app: Express): void {
               : undefined,
           actorLabel: req.auth!.label,
         });
-        res.json({ ...result, ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req) })) });
+        res.json({
+          ...result,
+          ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req), checkConnection: false })),
+        });
       } catch (err) {
         res.status(400).json({
           error: err instanceof Error ? err.message : 'تعذر إرسال رسالة الاختبار إلى جروب التليجرام.',
@@ -5492,7 +5496,7 @@ export function registerRoutes(app: Express): void {
         ok: true,
         inviteUrl: resolved.inviteUrl,
         groupChatId: resolved.groupChatId,
-        ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req) })),
+        ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req), checkConnection: false })),
       });
     })
   );
@@ -5512,7 +5516,7 @@ export function registerRoutes(app: Express): void {
           res.status(400).json({ error: result.error || result.skippedReason });
           return;
         }
-        res.json({ ok: true, result, ...(await getTelegramStatusPayload({ originUrl })) });
+        res.json({ ok: true, result, ...(await getTelegramStatusPayload({ originUrl, checkConnection: false })) });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'تعذر إرسال قائمة الغياب اليومي إلى جروب التليجرام.';
         console.error('Telegram send-daily-absence error:', err);
@@ -5546,7 +5550,7 @@ export function registerRoutes(app: Express): void {
           });
           return;
         }
-        res.json({ ok: true, result, ...(await getTelegramStatusPayload({ originUrl })) });
+        res.json({ ok: true, result, ...(await getTelegramStatusPayload({ originUrl, checkConnection: false })) });
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'تعذر إرسال التقارير الأسبوعية عبر تليجرام.';
         console.error('Telegram send-weekly error:', err);
@@ -5614,7 +5618,10 @@ export function registerRoutes(app: Express): void {
         res.status(400).json({ error: sendRes.error || 'فشل إرسال رسالة الاختبار على تليجرام.' });
         return;
       }
-      res.json({ ok: true, ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req) })) });
+      res.json({
+        ok: true,
+        ...(await getTelegramStatusPayload({ originUrl: getRequestOriginUrl(req), checkConnection: false })),
+      });
     })
   );
 }

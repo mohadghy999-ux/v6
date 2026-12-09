@@ -721,8 +721,8 @@ export async function checkAndHealTelegramConnection(options?: {
 
   try {
     const [me, initialWebhookInfo] = await Promise.all([
-      callTelegramApi<{ id: number; username?: string }>(botToken, 'getMe', {}, 8_000, { maxAttempts: 2 }),
-      callTelegramApi<TelegramWebhookInfoResult>(botToken, 'getWebhookInfo', {}, 8_000, { maxAttempts: 2 }),
+      callTelegramApi<{ id: number; username?: string }>(botToken, 'getMe', {}, 5_000, { maxAttempts: 1 }),
+      callTelegramApi<TelegramWebhookInfoResult>(botToken, 'getWebhookInfo', {}, 5_000, { maxAttempts: 1 }),
     ]);
 
     let webhookInfo = initialWebhookInfo;
@@ -763,7 +763,7 @@ export async function checkAndHealTelegramConnection(options?: {
               allowed_updates: ['message'],
               drop_pending_updates: false,
             },
-            10_000,
+            6_000,
             { maxAttempts: 2 }
           ).catch(() => undefined);
 
@@ -782,7 +782,7 @@ export async function checkAndHealTelegramConnection(options?: {
             botToken,
             'getWebhookInfo',
             {},
-            8_000,
+            5_000,
             { maxAttempts: 1 }
           ).catch(() => webhookInfo);
           healedWebhook = true;
